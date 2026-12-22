@@ -10,7 +10,7 @@ npm run typecheck # needs npm install first; pi types are installed
                   # to package.json dependencies
 ```
 
-`npm test` runs `node --experimental-strip-types --test test/` (Node ≥ 22.19).
+`npm test` runs `node --experimental-strip-types --test test/*.test.ts` (Node ≥ 22.19).
 `src/` is pure and pi-free except `src/register.ts` and
 `extensions/index.ts`, so the logic is unit-testable without pi.
 

@@ -199,7 +199,7 @@ and its own `test/` file). When adding one, all of the following apply:
 ## Testing
 
 - **Unit tests with Node's built-in `node:test`** — no test framework dependency. Run via
-  `npm test` (`node --experimental-strip-types --test test/`, Node ≥ 22.19); keep test files
+  `npm test` (`node --experimental-strip-types --test test/*.test.ts`, Node ≥ 22.19); keep test files
   free of pi imports. `npm run typecheck` needs `npm install` first (TypeScript is a
   devDependency); to resolve the host-provided `@earendil-works/*` types locally, install them
   with `--no-save` at the installed pi version — never add them to `package.json`.

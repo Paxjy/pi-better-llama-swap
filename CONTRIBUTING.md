@@ -60,7 +60,7 @@ npm run typecheck # needs npm install first
 ```
 
 Requires Node ≥ 22.19. `npm test` runs
-`node --experimental-strip-types --test test/` — no test framework, no
+`node --experimental-strip-types --test test/*.test.ts` — no test framework, no
 build step. For `typecheck` to resolve the host-provided
 `@earendil-works/*` types, install them locally with `--no-save` at the
 installed pi version (never add them to `package.json`); see
