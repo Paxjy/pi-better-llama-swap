@@ -1,0 +1,300 @@
+/**
+ * Configuration loading: environment variables > config file > built-in defaults.
+ *
+ * Pure with respect to pi: reads `process.env` and the filesystem only.
+ * Precedence and env var names follow the convention of the existing
+ * `@sidshaytay/pi-llama-swap` package so users can migrate without relearning
+ * configuration (see AGENTS.md).
+ *
+ * Invariants:
+ *  - `baseUrl` is normalized: no trailing slash, and must NOT already end in
+ *    `/v1` (the code appends it). Invalid values are a config error: log and
+ *    fall back to the default rather than guessing.
+ *  - Provider IDs must be unique across instances; duplicates are rejected.
+ *  - `apiKey` is never logged.
+ */
+
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import type { InstanceConfig, ResolvedConfig } from "./types.ts";
+
+export const DEFAULT_BASE_URL = "http://localhost:8080";
+export const DEFAULT_PROVIDER = "llama-swap";
+export const DEFAULT_API_KEY = "llama-server";
+export const DEFAULT_CONTEXT_WINDOW = 128_000;
+export const DEFAULT_MAX_TOKENS = 32_768;
+export const DEFAULT_FETCH_TIMEOUT_MS = 10_000;
+export const DEFAULT_LOAD_TIMEOUT_MS = 300_000;
+export const DEFAULT_MAX_PARALLEL_LOADS = 1;
+/** Hard cap: beyond this, concurrent loads mostly evict each other. */
+export const MAX_PARALLEL_LOADS_CAP = 4;
+
+/** Default exclude pattern: embedding / TTS / image families only. Conservative. */
+export const DEFAULT_EXCLUDE_PATTERN =
+  "image|diffusion|sdxl|flux|krea|lowvram|tts|embedding|embed|whisper|asr|bge|nomic|mxbai|e5|clip";
+
+export interface LoadConfigOptions {
+  /** Injectable environment for tests. */
+  env?: Record<string, string | undefined>;
+  /** Injectable agent directory for tests. */
+  agentDir?: string;
+  /** Receives non-secret configuration warnings. */
+  log?: (message: string) => void;
+}
+
+type RawRecord = Record<string, unknown>;
+
+function isRecord(value: unknown): value is RawRecord {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function positiveNumber(value: unknown): number | undefined {
+  if (typeof value === "number") {
+    return Number.isFinite(value) && value > 0 ? value : undefined;
+  }
+  if (typeof value === "string" && value.trim() !== "") {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+  }
+  return undefined;
+}
+
+// Node's timer implementation overflows above the signed 32-bit maximum.
+// Keep timeout values in a range AbortSignal.timeout() handles safely.
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
+/** Parse a timeout as a positive integer supported by AbortSignal.timeout(). */
+function timeoutValue(value: unknown): number | undefined {
+  const parsed = positiveNumber(value);
+  if (parsed === undefined || !Number.isSafeInteger(parsed) || parsed > MAX_TIMEOUT_MS) {
+    return undefined;
+  }
+  return parsed;
+}
+
+/** Parse a parallel-load count: positive integer, clamped to the cap. */
+function parallelLoadsValue(value: unknown): number | undefined {
+  const parsed = positiveNumber(value);
+  if (parsed === undefined) return undefined;
+  const count = Math.floor(parsed);
+  return count < 1 ? undefined : Math.min(count, MAX_PARALLEL_LOADS_CAP);
+}
+
+function booleanValue(value: unknown): boolean | undefined {
+  if (typeof value === "boolean") return value;
+  if (typeof value !== "string") return undefined;
+  if (value === "1" || value === "true") return true;
+  if (value === "0" || value === "false") return false;
+  return undefined;
+}
+
+function normalizeBaseUrl(value: unknown): string | null {
+  if (typeof value !== "string" || value.trim() === "") return null;
+  const normalized = value.trim().replace(/\/+$/, "");
+  if (/\/v1$/i.test(normalized)) return null;
+  try {
+    const parsed = new URL(normalized);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+  } catch {
+    return null;
+  }
+  return normalized;
+}
+
+function defaultInstance(): InstanceConfig {
+  return {
+    baseUrl: DEFAULT_BASE_URL,
+    provider: DEFAULT_PROVIDER,
+    apiKey: DEFAULT_API_KEY,
+  };
+}
+
+function resolveAgentDir(
+  explicit: string | undefined,
+  env: Record<string, string | undefined>,
+): string {
+  const configured = explicit ?? env.PI_CODING_AGENT_DIR;
+  if (!configured) return join(homedir(), ".pi", "agent");
+  if (configured === "~") return homedir();
+  if (configured.startsWith("~/")) return join(homedir(), configured.slice(2));
+  return configured;
+}
+
+function readSettings(agentDir: string): RawRecord {
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(join(agentDir, "settings.json"), "utf8"));
+    if (!isRecord(parsed)) return {};
+    const section = parsed["llama-swap"];
+    return isRecord(section) ? section : {};
+  } catch {
+    return {};
+  }
+}
+
+function validRegex(pattern: string): boolean {
+  try {
+    new RegExp(pattern, "i");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function resolveExclude(
+  envValue: string | undefined,
+  fileValue: unknown,
+  log: (message: string) => void,
+): string {
+  const candidates = [envValue, typeof fileValue === "string" ? fileValue : undefined];
+  for (const candidate of candidates) {
+    if (candidate === undefined || candidate === "") continue;
+    if (validRegex(candidate)) return candidate;
+    log("Ignoring an invalid llama-swap exclude regex; using the next configured value");
+  }
+  return DEFAULT_EXCLUDE_PATTERN;
+}
+
+/**
+ * Resolve the effective configuration.
+ *
+ * Reads the `"llama-swap"` section of the pi agent `settings.json` (honoring
+ * `PI_CODING_AGENT_DIR`) and overlays `LLAMA_SWAP_*`, unless a structured
+ * `instances` list is present. In that case the list defines the structure and
+ * environment variables do not apply.
+ */
+export function loadConfig(options: LoadConfigOptions = {}): ResolvedConfig {
+  const env = options.env ?? process.env;
+  const log = options.log ?? (() => {});
+  const settings = readSettings(resolveAgentDir(options.agentDir, env));
+  const hasInstances = Object.prototype.hasOwnProperty.call(settings, "instances");
+
+  let instances: InstanceConfig[] = [];
+  let contextWindowFallback: number;
+  let maxTokensFallback: number;
+  let excludePattern: string;
+  let fetchTimeoutMs: number;
+  let loadTimeoutMs: number;
+  let maxParallelLoads: number;
+  let verbose: boolean;
+  let promptLoad: boolean;
+
+  if (hasInstances) {
+    // A structured list is authoritative; env vars deliberately do not overlay it.
+    if (Array.isArray(settings.instances)) {
+      const seenProviders = new Set<string>();
+      for (const raw of settings.instances) {
+        const instance = normalizeInstance(raw, log);
+        if (!instance) continue;
+        if (seenProviders.has(instance.provider)) {
+          log(`Ignoring duplicate llama-swap provider ID: ${instance.provider}`);
+          continue;
+        }
+        seenProviders.add(instance.provider);
+        instances.push(instance);
+      }
+    } else {
+      log("Ignoring a malformed llama-swap instances list; using the default instance");
+    }
+    if (instances.length === 0) instances = [defaultInstance()];
+
+    contextWindowFallback =
+      positiveNumber(settings.contextWindow) ?? DEFAULT_CONTEXT_WINDOW;
+    maxTokensFallback = positiveNumber(settings.maxTokens) ?? DEFAULT_MAX_TOKENS;
+    excludePattern = resolveExclude(undefined, settings.exclude, log);
+    fetchTimeoutMs =
+      timeoutValue(settings.timeoutMs) ??
+      timeoutValue(settings.fetchTimeoutMs) ??
+      DEFAULT_FETCH_TIMEOUT_MS;
+    loadTimeoutMs = timeoutValue(settings.loadTimeoutMs) ?? DEFAULT_LOAD_TIMEOUT_MS;
+    maxParallelLoads =
+      parallelLoadsValue(settings.maxParallelLoads) ?? DEFAULT_MAX_PARALLEL_LOADS;
+    verbose = typeof settings.verbose === "boolean" ? settings.verbose : false;
+    promptLoad = typeof settings.promptLoad === "boolean" ? settings.promptLoad : true;
+  } else {
+    const flat = normalizeInstance(
+      {
+        url: env.LLAMA_SWAP_URL ?? settings.url ?? DEFAULT_BASE_URL,
+        provider: env.LLAMA_SWAP_PROVIDER ?? settings.provider ?? DEFAULT_PROVIDER,
+        apiKey: env.LLAMA_SWAP_API_KEY ?? settings.apiKey ?? DEFAULT_API_KEY,
+      },
+      log,
+    );
+    instances = [flat ?? defaultInstance()];
+
+    contextWindowFallback =
+      positiveNumber(env.LLAMA_SWAP_CONTEXT_WINDOW) ??
+      positiveNumber(settings.contextWindow) ??
+      DEFAULT_CONTEXT_WINDOW;
+    maxTokensFallback =
+      positiveNumber(env.LLAMA_SWAP_MAX_TOKENS) ??
+      positiveNumber(settings.maxTokens) ??
+      DEFAULT_MAX_TOKENS;
+    fetchTimeoutMs =
+      timeoutValue(env.LLAMA_SWAP_TIMEOUT_MS) ??
+      timeoutValue(settings.timeoutMs) ??
+      timeoutValue(settings.fetchTimeoutMs) ??
+      DEFAULT_FETCH_TIMEOUT_MS;
+    loadTimeoutMs =
+      timeoutValue(env.LLAMA_SWAP_LOAD_TIMEOUT_MS) ??
+      timeoutValue(settings.loadTimeoutMs) ??
+      DEFAULT_LOAD_TIMEOUT_MS;
+    maxParallelLoads =
+      parallelLoadsValue(env.LLAMA_SWAP_MAX_PARALLEL_LOADS) ??
+      parallelLoadsValue(settings.maxParallelLoads) ??
+      DEFAULT_MAX_PARALLEL_LOADS;
+    excludePattern = resolveExclude(env.LLAMA_SWAP_EXCLUDE, settings.exclude, log);
+
+    const envVerbose = booleanValue(env.LLAMA_SWAP_VERBOSE);
+    if (env.LLAMA_SWAP_VERBOSE !== undefined && envVerbose === undefined) {
+      log("Ignoring an invalid LLAMA_SWAP_VERBOSE value");
+    }
+    verbose = envVerbose ?? (typeof settings.verbose === "boolean" ? settings.verbose : false);
+
+    const envPromptLoad = booleanValue(env.LLAMA_SWAP_PROMPT_LOAD);
+    if (env.LLAMA_SWAP_PROMPT_LOAD !== undefined && envPromptLoad === undefined) {
+      log("Ignoring an invalid LLAMA_SWAP_PROMPT_LOAD value");
+    }
+    promptLoad =
+      envPromptLoad ?? (typeof settings.promptLoad === "boolean" ? settings.promptLoad : true);
+  }
+
+  return {
+    instances,
+    contextWindowFallback,
+    maxTokensFallback,
+    excludePattern,
+    fetchTimeoutMs,
+    loadTimeoutMs,
+    maxParallelLoads,
+    verbose,
+    promptLoad,
+  };
+}
+
+/**
+ * Normalize and validate a single raw instance entry.
+ * Returns null (and logs) when the entry is unusable instead of throwing,
+ * so one bad instance never sinks the others.
+ */
+export function normalizeInstance(
+  raw: unknown,
+  log: (message: string) => void = () => {},
+): InstanceConfig | null {
+  if (!isRecord(raw)) {
+    log("Ignoring a malformed llama-swap instance");
+    return null;
+  }
+  const baseUrl = normalizeBaseUrl(raw.url ?? raw.baseUrl ?? DEFAULT_BASE_URL);
+  if (!baseUrl) {
+    log("Ignoring a llama-swap instance with an invalid or /v1-suffixed base URL");
+    return null;
+  }
+  const provider =
+    typeof raw.provider === "string" && raw.provider.trim() !== ""
+      ? raw.provider.trim()
+      : DEFAULT_PROVIDER;
+  const apiKey =
+    typeof raw.apiKey === "string" && raw.apiKey !== "" ? raw.apiKey : DEFAULT_API_KEY;
+  return { baseUrl, provider, apiKey };
+}

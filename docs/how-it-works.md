@@ -1,0 +1,427 @@
+# How it works
+
+pi-better-llama-swap turns llama-swap's live `/v1/models` listing into pi
+provider models, with per-model reasoning efforts and context sizes taken
+from the server itself. This page explains the mechanics; for setup see
+[configuration.md](configuration.md), for development see
+[development.md](development.md).
+
+## Lifecycle
+
+```
+pi starts
+  └─ factory: loadConfig() (env > settings.json > defaults)
+       └─ registerProviders(): one-shot GET {baseUrl}/v1/models per instance
+            └─ pi.registerProvider(name, { baseUrl: {root}/v1, models, refreshModels })
+
+pi refreshes models (or /model, or /llama-swap-refresh)
+  └─ refreshModels: GET /v1/models  (never POSTs, never persists)
+       └─ each entry → contextWindow + reasoning + thinkingLevelMap
+
+session_start
+  └─ re-discover; diff IDs / effort signatures against the previous refresh
+       ├─ new model IDs → one consent prompt (load → rediscover → unload)
+       └─ effort/context changes → notify (no prompt, no reload)
+```
+
+- **Live, not cached.** Every refresh fetches `GET /v1/models`. The extension
+  keeps no catalog on disk — only in-memory bookkeeping (previous IDs and
+  effort signatures) so it can spot new or changed models.
+- **Discovery never loads models.** llama-swap loads models lazily on chat
+  requests, so a discovery POST would defeat lazy loading. The only POSTs
+  are the consent-gated enrichment load and the unload that follows it.
+- **One provider per instance.** Re-registering replaces the provider with
+  the same ID, so refreshes are idempotent. Hand-maintained `models.json`
+  `modelOverrides` apply on top of whatever discovery returns.
+- **A down server never breaks pi.** Discovery failures return an empty
+  catalog and notify (throttled); pi starts normally with an empty provider.
+
+## The two-phase refresh
+
+pi-ai always runs `refreshModels` twice per refresh: first with
+`allowNetwork: false` to restore cached state (publishing whatever is
+returned), then with `allowNetwork: true` for live discovery. Returning `[]`
+in the first phase would wipe the factory's initial models, so the
+extension serves its last successful discovery there and only fetches in
+the network phase.
+
+## Effort extraction → `thinkingLevelMap`
+
+Efforts come from the server, in priority order:
+
+1. `reasoning.supported_efforts`
+2. `capabilities.effort` — keys whose `supported === true` (the boolean
+   `supported` summary key is ignored)
+3. `meta.llamaswap.reasoning.efforts`
+4. `reasoning_options` with `type: "effort"` → `values`
+
+Mapping is identity only: a reported `low` becomes pi's `low`, and so on.
+The extension never invents or aliases efforts (`high` is never mapped to
+`xhigh`, etc.); aliasing belongs in `models.json` overrides.
+
+- Unsupported `off` / `minimal` / `low` / `medium` / `high` levels are set
+  to `null` in `thinkingLevelMap` — pi 1.10.0 hides only `null` entries;
+  omitted base levels fall back to provider defaults and stay offered.
+- `xhigh` / `max` are opt-in: included only when the server reports them.
+- Models reporting no effort data get `reasoning: false` and no map.
+- `off` is never mapped to a guessed disabling value. Live probing showed
+  `reasoning_effort: "none"` does not disable thinking on llama-server, so
+  `off` stays hidden (`null`) unless a disabling value is verified.
+
+## Context sizes
+
+Each model's `contextWindow` is taken from the server, in order:
+
+`context_length` → `context_window` → `meta.llamaswap.n_ctx` → configured
+fallback (default `128000`).
+
+`maxTokens` is a fixed fallback (default `32768`); the server reports no
+output limit.
+
+## First-load enrichment
+
+llama-swap only learns a model's context and reasoning efforts the **first
+time it loads it** — it probes the upstream (`llama-server` via `/props`)
+and caches the answer. Until then, `/v1/models` reports just the model ID:
+
+```json
+{ "id": "Qwen4-35b-3a", "meta": { "llamaswap": { "type": "model" } }, "status": { "value": "unloaded" } }
+```
+
+Once loaded once, the metadata is reported even while unloaded. An enriched
+entry looks like:
+
+```json
+{
+  "id": "Muse-Glimmer-1.5-30B",
+  "architecture": { "input_modalities": ["text"], "modality": "text->text", "output_modalities": ["text"] },
+  "capabilities": {
+    "effort": { "high": { "supported": true }, "low": { "supported": true }, "max": { "supported": false },
+                "medium": { "supported": true }, "supported": true, "xhigh": { "supported": true } },
+    "function_calling": true,
+    "thinking": { "supported": true, "types": { "disabled": { "supported": true }, "enabled": { "supported": true } } }
+  },
+  "supported_parameters": ["tools", "tool_choice", "reasoning", "reasoning_effort"],
+  "context_length": 256000,
+  "context_window": 256000,
+  "reasoning": { "mandatory": false, "supported_efforts": ["low", "medium", "high", "xhigh"] },
+  "reasoning_options": [{ "type": "effort", "values": ["low", "medium", "high", "xhigh"] }],
+  "meta": { "llamaswap": { "reasoning": { "efforts": ["low", "medium", "high", "xhigh"], "supported": true },
+                           "type": "model", "upstream": "llama-server" }, "n_ctx": 256000 },
+  "status": { "value": "loaded" }
+}
+```
+
+Upstreams not covered by autodetection (e.g. Strata) never report effort
+data, loaded or not — for those, use `models.json` `modelOverrides`.
+
+## New-model load prompt
+
+When a refresh detects model IDs not seen in the previous successful
+refresh (the first-ever refresh is a baseline and never prompts), the
+extension asks once per model ID per extension instance on `session_start`
+(pi recreates the instance when sessions are replaced). The
+prompt is two-step: first *which* models — load all, choose individually
+(one confirm per model), or skip all — then, for batches of two or more,
+*how* — sequentially (1 at a time) or in parallel. All dialogs in this
+flow, including the per-model confirms, auto-dismiss after 120 seconds;
+dismissal means skip all, or the configured parallelism default,
+respectively. Loading once lets
+llama-swap discover the model's context and efforts. Each load issues
+one minimal chat completion (`max_tokens: 1`), re-discovers, then
+unloads the model via `POST {root}/api/models/unload/{modelId}` so
+probing does not pin GPU/RAM until TTL. The unload is skipped when the
+model was already loaded before the probe or is pi's currently selected
+model — probing must not evict a resident model, and unloading the
+active model would just force an immediate reload. If the pre-probe
+discovery fails, the probe is skipped instead of guessing whether a
+resident model might be evicted. The status line
+shows which model is loading while a batch runs, and each outcome
+(success, reason-specific load failure, failed unload) is notified.
+Parallel loads are opt-in per batch or via `maxParallelLoads` (default
+1, clamped to 4) because concurrent loads fight over GPU/RAM and evict
+each other in llama-swap. Disable the automatic prompt with
+`promptLoad: false` or `LLAMA_SWAP_PROMPT_LOAD=0`.
+
+The same selection flow is available on demand with `/llama-swap-load`:
+it re-offers every still-bare model (never loaded,
+or loaded by a non-autodetect upstream) regardless of `promptLoad`.
+
+Loads of large models legitimately take minutes, so each probe load is
+bounded by `loadTimeoutMs` (default 5 minutes, see
+[configuration.md](configuration.md)). On timeout or any other load
+failure, the batch does not stop: the model is unloaded best-effort (a
+failed load may still have left the upstream starting it), an error is
+notified, and the next model is attempted. Prompted IDs are scoped to the
+extension instance; pi reloads/rebinds extensions when sessions are
+replaced, so a new session gets a fresh prompt set. Within one instance,
+an offered model is not re-prompted. A refresh that throws likewise
+unloads and continues instead of stranding the batch.
+
+## Changed efforts for a known model
+
+If a known model's effort signature (effort words + `contextWindow`)
+changes between refreshes — for example after hand-pinning
+`capabilities.reasoning_efforts` in llama-swap's `config.yaml`, which wins
+over autodetection — the extension notifies (old → new) and applies the
+new set. It never prompts to load or auto-reloads a known model: a cached
+autodetection only refreshes on the next natural load.
+
+To force a re-probe on demand, use `/llama-swap-reprobe <modelId>`:
+unload → load → re-discover → unload. A failed or timed-out load also
+gets a best-effort cleanup unload unless the caller aborted. Never
+automatic, never in bulk.
+
+## Refresh scenarios
+
+All examples below are **theoretical** — they describe what the extension
+does with a given `/v1/models` payload; no model is loaded to produce them.
+Discovery itself is always a read-only `GET`. The only loads are the
+consent-gated enrichment ones (yes answers, `/llama-swap-load`,
+`/llama-swap-context`, `/llama-swap-reprobe`).
+
+What discovery actually compares between refreshes:
+
+- **The set of model IDs** (after the `exclude` filter).
+- **Each known model's effort signature**: the sorted list of
+  `thinkingLevelMap` levels that map to a string, plus `contextWindow`.
+
+Everything else is invisible to change detection: `status`
+(`loaded` ↔ `unloaded`), the order efforts are listed in the payload, and
+the raw payload shape. Detection only runs after a baseline — the
+first-ever successful refresh establishes it and never prompts or
+notifies about changes. Bookkeeping is per extension instance: pi recreates
+it on session replacement, and a new pi process starts from scratch.
+
+| What changed in the listing | Detected as | User-visible effect | Loads anything? |
+|---|---|---|---|
+| New ID (any state) | New model | One batched prompt on `session_start` | Only if you say yes |
+| Known ID, signature changed | Effort/context change | Notify (old → new) | Never |
+| Known ID, status only | Nothing | Nothing | Never |
+| ID removed | Nothing | Silently gone from `/model` | Never |
+| Fetch failed / timed out / aborted | Error | Throttled warning; last good catalog kept for the offline phase | Never |
+| Valid empty list | Baseline / removal of all | "no models discovered" warning | Never |
+| Malformed entries mixed in | Skipped individually | Good entries still register | Never |
+
+### 1. First contact — the baseline
+
+**1.1 Mixed catalog, server up.** First pi start: one `GET /v1/models`
+in the factory, then again on `session_start`. Whatever arrives is the
+baseline — enriched or bare, loaded or unloaded, no prompts, no change
+notifications.
+
+```
+GET /v1/models → 5 models
+  Muse-Glimmer-1.5-30B   enriched, loaded     low/medium/high/xhigh, 256k
+  NemoChonk-Nano-95B       enriched, unloaded   low/high/max, 256k
+  Qwen4-35b-3a             bare, unloaded       fallback: reasoning off, 128k
+  Qwen3.8-Flash-Next       bare (Strata)        models.json override applies
+  NemoChonk-Nano-95B-test  bare (Strata)        fallback
+→ /model lists all 5; /thinking on Muse offers exactly low/medium/high/xhigh
+```
+
+**1.2 Server down at startup.** Connection refused (or timeout) during
+the factory discovery → provider is still registered, with an empty model
+list; pi starts normally. On `session_start`, the refresh fails again and
+a throttled warning fires. When llama-swap comes back, the next refresh
+returns the full catalog; because the first *successful* refresh is the
+baseline, none of those models trigger new-model prompts.
+
+**1.3 Valid empty list (or every entry malformed).** A `200` with
+`"data": []` — or a payload where every entry is malformed and gets
+skipped — is a successful refresh with zero models, not an error. It
+still establishes the baseline, and `session_start` warns
+"no models discovered". If models appear on a later refresh, they are all
+"new" and prompt as usual.
+
+### 2. A new ID pops up
+
+Detection is by ID only — bare-ness, enrichment, and status do not
+matter. The prompt fires at most once per ID per extension instance (even a
+"no" marks it asked), only from `session_start`, and only when
+`promptLoad` is enabled.
+
+**2.1 New ID, bare and unloaded — the classic case.** You add a model to
+llama-swap's `config.yaml`; pi has never seen the ID.
+
+```
+session_start → GET /v1/models → one extra bare entry:
+  { "id": "NewModel-7B", "meta": { "llamaswap": { "type": "model" } },
+    "status": { "value": "unloaded" } }
+→ prompt: "New model(s) detected: NewModel-7B. Loading once makes
+    llama-swap discover each model's context size and reasoning efforts…"
+  yes → POST /v1/chat/completions (max_tokens: 1) → /props probed
+        → GET /v1/models (now enriched) → re-register
+        → POST /api/models/unload/NewModel-7B
+    → pi now shows its real context and /thinking levels
+  no  → nothing happens; no re-prompt this session. The model stays in
+        /model with fallback values until its first real use enriches it
+```
+
+**2.2 New ID, already loaded.** Another client (or a llama-swap preload
+hook) loaded the model before pi's next refresh, so the entry is enriched
+and `status: loaded`. The prompt still fires — detection does not care.
+Answering yes issues a normal one-token chat request (the model is
+resident, so no weight load), re-discovers, and **skips the unload**,
+because the model was already loaded before the probe.
+
+**2.3 New ID, already enriched but unloaded.** llama-swap preloaded it
+once (startup hook) and unloaded it again, caching the metadata. Same
+prompt; enrichment re-discovers the same data and unloads afterwards as
+usual.
+
+**2.4 x new IDs at once.** Add five models, restart pi: one prompt names
+all five. Yes → each is enriched **sequentially** (one load → rediscover
+→ unload at a time); a failed load notifies for that model and the rest
+still proceed. No → all five are left untouched, none re-asked this
+session.
+
+**2.5 New ID from a non-autodetect upstream (Strata).** The load
+succeeds, but the entry stays bare forever — Strata never reports
+efforts. No error, no retry prompt; the model keeps fallback values and
+any `models.json` override. The prompt was still worth it for the
+context size only if Strata happens to report one.
+
+**2.6 New ID discovered mid-session.** You run `/model` or
+`/llama-swap-refresh` and a new ID appears: it is registered immediately
+with fallbacks, but **no prompt fires** — prompts only run on
+`session_start`. It stays pending until the next `session_start`, and if
+the ID disappears before then, the pending entry is pruned silently.
+
+**2.7 `promptLoad: false`.** No prompt ever; new IDs appear with
+fallbacks and enrich on first real use. (`/llama-swap-context` still
+asks on its own — it does not check `promptLoad`.)
+
+**2.8 Enrichment hiccups.** Load failure → error notify, previous
+registration untouched, no retry prompt this session. Load succeeded but
+the post-probe unload fails → the refreshed catalog is kept and the
+model simply stays loaded until llama-swap's TTL unloads it.
+
+### 3. A known ID changes
+
+**3.1 Status flips only.** `loaded` ↔ `unloaded` between refreshes
+(e.g. TTL eviction): nothing. Models are registered regardless of
+status, and status is not part of the signature.
+
+**3.2 Efforts hand-pinned in `config.yaml`.** You set
+`capabilities.reasoning_efforts` for an existing model. llama-swap
+serves the pin immediately, so the next refresh sees a signature change
+and notifies — no prompt, no load:
+
+```
+effort signature changed (low/high/max → low/high)
+→ notify: "NemoChonk-Nano-95B updated: efforts high, low, max → high, low;
+    context 256000 → 256000"
+```
+
+**3.3 Context only.** The signature includes `contextWindow`, so a
+context change with identical efforts also notifies (the efforts line
+just reads the same on both sides). This is how a reloaded model with a
+different `--ctx-size` surfaces — after it has loaded once (see 3.5).
+
+**3.4 Efforts and context both change.** One notification covers both
+sides of the diff.
+
+**3.5 Same ID, edited start command — the stale-cache case.** You change
+the model's command in `config.yaml` (new GGUF, different `--ctx-size`,
+new chat template). **Nothing is detected.** llama-swap only re-probes
+`/props` when the model becomes ready, so until the next load the listing
+still reports the old context and efforts — the signature is unchanged,
+no notification, no prompt. The new values appear after:
+
+- the model's next natural load (first prompt), then a refresh — which
+  then surfaces as a signature change (3.3/3.4), or
+- `/llama-swap-reprobe <modelId>` — unload → load → rediscover →
+  unload, on demand. Never automatic, never in bulk.
+
+Contrast with 3.2: hand-pinned `reasoning_efforts` are served from
+config without a load; autodetected values are cached from the last load
+and only refresh on the next one.
+
+**3.6 Bare model used naturally.** You said no to the prompt (or
+`promptLoad` is off) and simply selected the bare model and chatted.
+llama-swap loads it and caches the metadata; the next refresh sees the
+fallback signature (`reasoning: false`, 128k) become a real one → change
+notification. The ID was already known, so no new-model prompt.
+
+**3.7 Effort order in the payload changes.** `["low","high"]` becomes
+`["high","low"]`: no notification — the signature is sorted.
+
+### 4. IDs disappear
+
+**4.1 One model removed from `config.yaml`.** It vanishes from `/model`
+on the next refresh, silently — removal is not a notifiable event. If it
+was a pending new ID never prompted about, the pending entry is pruned
+and no prompt ever fires for it.
+
+**4.2 All models removed.** Valid empty refresh → "no models discovered"
+warning (throttled), provider stays registered but empty.
+
+### 5. Failures and edges
+
+**5.1 Server goes down mid-session.** The network phase returns `[]`
+and a throttled warning fires, but `state.models` and the ID/signature
+bookkeeping are left untouched — so the `allowNetwork: false` phase
+keeps serving the last good catalog, and when the server returns there
+are no false "new model" or "changed" reports. If the server is down at
+`session_start`, `notifyOutcome` warns once per 60s per state change.
+
+**5.2 Timeout or abort.** Same error path as 5.1; aborts are
+distinguished internally (`aborted: true`) rather than masquerading as
+an empty catalog.
+
+**5.3 Malformed entries mixed in.** An entry with no `id`, a non-object
+row, etc. is skipped; the rest of the catalog still registers. One bad
+model never sinks the whole list.
+
+**5.4 Excluded model.** A model matching the `exclude` regex is
+filtered before any bookkeeping: invisible to registration, new-ID
+prompts, and change notifications alike.
+
+**5.5 Two instances, one down.** Each instance has independent state.
+The healthy one refreshes, prompts, and notifies normally; the down one
+warns and keeps its last good catalog.
+
+**5.6 New pi process.** All bookkeeping resets. The first successful
+refresh is a fresh baseline, so models that were "new" last session do
+not re-prompt.
+
+### 6. Explicit commands
+
+**6.1 `/llama-swap-refresh`.** Rediscover + re-register every instance;
+drains pending change notifications; reports counts or errors. Never
+prompts for new IDs (see 2.6).
+
+**6.2 `/llama-swap-context <modelId>`.** Enriched → just reports the
+context. Bare → confirm, then enrich with the same keep-loaded rules as
+the prompt (already-loaded and currently-selected models are not
+unloaded afterwards). Unknown ID → error, nothing loaded.
+
+**6.3 `/llama-swap-reprobe <modelId>`.** First validates the ID via
+discovery only (never loads an unknown ID), then unload → load →
+rediscover → unload and reports the new efforts/context. Unload failure
+at the end warns but keeps the refreshed catalog.
+
+**6.4 `/llama-swap-load`.** On-demand version
+of the session-start selection flow, regardless of `promptLoad`. One raw
+discovery per instance filters to still-bare entries (`isEnrichedEntry`
+is false: no usable context/effort metadata), then the same two-step
+selection runs — which models (all / individually / skip), then
+sequential vs. parallel for two or more. Prompted-ID bookkeeping is not
+used, so an on-demand offer does not suppress a later session-start
+prompt. If no bare models remain, it just notifies that everything is
+already discovered.
+
+## Module map
+
+| Module | Responsibility |
+|---|---|
+| `src/types.ts` | Shared types only: raw `/v1/models` shape, resolved config |
+| `src/config.ts` | Config file + env loading, validation, precedence |
+| `src/discover.ts` | `GET /v1/models`: fetch, timeout, defensive parsing |
+| `src/load.ts` | Consent-gated load (minimal chat request) and unload |
+| `src/enrich.ts` | Load/unload sequencing: keep-loaded decision, unload-in-finally (pi-free, injected deps) |
+| `src/efforts.ts` | Effort extraction + `thinkingLevelMap` construction (pure) |
+| `src/models.ts` | llama-swap entry → pi model mapping (pure) |
+| `src/register.ts` | pi-facing: config → `pi.registerProvider` calls |
+| `extensions/pi-better-llama-swap.ts` | Extension entry: factory, commands, `session_start` |

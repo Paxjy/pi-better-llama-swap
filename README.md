@@ -1,0 +1,289 @@
+# pi-better-llama-swap
+
+Pi harness extension that auto-discovers models from a llama-swap instance and
+registers them in `/model`, generating each model's `thinkingLevelMap` from the
+reasoning efforts the server reports — so `/thinking` only offers valid levels
+per model. It also picks up each model's real context size from the server and
+sets it in pi automatically.
+
+## Install
+
+```bash
+pi install /path/to/pi-better-llama-swap
+```
+
+Requires Node ≥ 22.19 and pi 1.10.0 (the provider API this extension targets).
+The extension is plain TypeScript loaded by pi's jiti — no build step. It has
+no runtime dependencies.
+
+## How discovery works (first load matters)
+
+On startup, on every pi model refresh, and on `/llama-swap-refresh`, the
+extension fetches `GET {baseUrl}/v1/models` live — nothing is persisted. The
+catalog is never cached on disk, and discovery never loads sleeping models.
+
+llama-swap only learns a model's context and reasoning efforts the **first
+time it loads it** — it probes the upstream (`llama-server` via `/props`) and
+caches the answer. Until then, `/v1/models` reports just the model ID, so the
+extension falls back to defaults (`reasoning: false`, configured context
+fallback) for that model. Once loaded once, the metadata is reported even
+while the model is unloaded.
+
+When the extension detects a brand-new model, it asks once per extension
+instance (pi recreates the instance on session replacement) whether to load
+it for you — one minimal chat request triggers the load, the
+extension re-discovers, then unloads the model again (unless it was already
+loaded or is your current model) so the load does not pin GPU/RAM until TTL.
+Answering no leaves it untouched, and `promptLoad: false` /
+`LLAMA_SWAP_PROMPT_LOAD=0` disables the prompt entirely.
+
+Upstreams that don't autodetect (e.g. Strata) never report effort data,
+loaded or not; give those models a `thinkingLevelMap` via `models.json`
+`modelOverrides` instead (see below).
+
+## How it works
+
+(See [docs/how-it-works.md](docs/how-it-works.md) for the full picture:
+two-phase refresh, first-load enrichment, refresh scenarios.)
+
+```
+pi starts
+  └─ factory: loadConfig() (env > settings.json > defaults)
+       └─ registerProviders(): one-shot GET {baseUrl}/v1/models per instance
+            └─ pi.registerProvider(name, { baseUrl: {root}/v1, models, refreshModels })
+
+pi refreshes models (or /model, /llama-swap-refresh)
+  └─ refreshModels: GET /v1/models  (never POSTs, never persists)
+       └─ each entry → contextWindow + reasoning + thinkingLevelMap
+
+session_start
+  └─ re-discover; diff IDs/efforts against the previous refresh
+       ├─ new model IDs → one consent prompt (load → rediscover → unload)
+       └─ effort/context changes → notify (no prompt, no reload)
+```
+
+Key points:
+
+- **Live, not cached.** Every refresh fetches `GET /v1/models`. The extension
+  keeps no catalog on disk — only in-memory bookkeeping (previous IDs and
+  effort signatures) so it can spot new or changed models.
+- **Discovery never loads models.** The only POSTs are the consent-gated
+  enrichment load and the unload that follows it.
+- **One provider per instance.** Re-registering replaces the provider with the
+  same ID, so refreshes are idempotent. Hand-maintained `models.json`
+  `modelOverrides` apply on top of whatever discovery returns.
+- **Pure logic in `src/`**, pi-facing wiring in `extensions/pi-better-llama-swap.ts` and
+  `src/register.ts`. No runtime dependencies; Node built-ins + `fetch` only.
+
+## Context sizes
+
+Each model's `contextWindow` is taken from the server, in order:
+`context_length` → `context_window` → `meta.llamaswap.n_ctx` → the configured
+fallback (default `128000`). `/llama-swap-context <modelId>` shows a model's
+context; for a model with no reported context it asks first, then loads,
+discovers, and unloads so the real size is set in pi.
+
+## Effort mapping
+
+Efforts come from the server, in priority order:
+`reasoning.supported_efforts` → `capabilities.effort` (only entries with
+`supported: true`) → `meta.llamaswap.reasoning.efforts` →
+`reasoning_options[type=effort].values`. Mapping is identity only: a reported
+`low` becomes pi's `low`, and so on. Never aliased (`high` is never mapped to
+`xhigh`, etc.).
+
+- Unsupported `off` / `minimal` / `low` / `medium` / `high` levels are set to
+  `null` in `thinkingLevelMap`, so pi hides them.
+- `xhigh` / `max` are opt-in: included only when the server reports them.
+- Models reporting no effort data get `reasoning: false` and no
+  `thinkingLevelMap` — override them per model if needed (below).
+- `off` is never mapped to a guessed disabling value; it stays hidden until
+  the disabling value is verified live against the upstream.
+
+## Configuration
+
+(See [docs/configuration.md](docs/configuration.md) for the full
+reference: instances, precedence rules, `models.json` overrides, and
+migration from `@sidshaytay/pi-llama-swap`.)
+
+Config file (`"llama-swap"` section in `~/.pi/agent/settings.json`, or the
+directory in `PI_CODING_AGENT_DIR`) plus environment variables; env vars take
+precedence over the file, which takes precedence over built-in defaults.
+The extension never writes your config files.
+
+Flat form (single instance):
+
+```json
+{
+  "llama-swap": {
+    "url": "http://localhost:8080",
+    "provider": "llama-swap",
+    "apiKey": "llama-server",
+    "contextWindow": 128000,
+    "maxTokens": 32768,
+    "exclude": "embedding|tts|...",
+    "promptLoad": true,
+    "timeoutMs": 10000,
+    "verbose": false
+  }
+}
+```
+
+Multiple instances use an `instances` array instead (env vars do not apply
+when `instances` is present):
+
+```json
+{
+  "llama-swap": {
+    "instances": [
+      { "url": "http://localhost:8080", "provider": "llama-swap" },
+      { "url": "http://gpu-box:8081", "provider": "llama-swap-2", "apiKey": "…" }
+    ],
+    "contextWindow": 128000,
+    "maxTokens": 32768,
+    "promptLoad": true
+  }
+}
+```
+
+`url` must be the root URL **without** `/v1` (the extension appends it) and
+without a trailing slash (trailing slashes are stripped).
+
+| Setting | File key | Env var | Default |
+|---|---|---|---|
+| Base URL | `url` | `LLAMA_SWAP_URL` | `http://localhost:8080` |
+| Provider ID | `provider` | `LLAMA_SWAP_PROVIDER` | `llama-swap` |
+| API key (dummy is fine) | `apiKey` | `LLAMA_SWAP_API_KEY` | `llama-server` |
+| Context-window fallback | `contextWindow` | `LLAMA_SWAP_CONTEXT_WINDOW` | `128000` |
+| Max-tokens fallback | `maxTokens` | `LLAMA_SWAP_MAX_TOKENS` | `32768` |
+| Exclude regex (model IDs to hide) | `exclude` | `LLAMA_SWAP_EXCLUDE` | embedding/TTS/image families |
+| Fetch timeout (ms) | `timeoutMs` | `LLAMA_SWAP_TIMEOUT_MS` | `10000` |
+| Verbose debug logging | `verbose` | `LLAMA_SWAP_VERBOSE=1` | `false` |
+| Ask before loading new models | `promptLoad` | `LLAMA_SWAP_PROMPT_LOAD=0` | `true` |
+
+## Commands
+
+| Command | TL;DR |
+|---|---|
+| `/llama-swap-refresh` | Read-only catalog sync: rediscover and re-register; nothing loads. |
+| `/llama-swap-load` | Enriches models with *missing* metadata, in a batch you pick. |
+| `/llama-swap-reprobe <modelId>` | Forces *one* model to be re-probed when its cached metadata is stale. |
+| `/llama-swap-context <modelId>` | Shows (or discovers) one model's context. |
+
+The extension registers four commands:
+
+- **`/llama-swap-refresh`** — Re-discover every configured instance with
+  `GET /v1/models` and re-register the providers immediately, so `/model`
+  reflects the current catalog without restarting pi. Reports how many
+  models were found per instance and notifies about effort/context changes
+  for known models. Discovery only: nothing is loaded and no new-model
+  load prompt is offered.
+- **`/llama-swap-load`** — On-demand version of
+  the session-start load prompt. It discovers each instance and re-offers
+  every model that still reports no usable context or effort data (never
+  loaded, or loaded by a non-autodetect upstream), ignoring the
+  `promptLoad` setting. You choose which models (load all / choose
+  individually / skip), then — for two or more — sequential vs. parallel
+  loading. Each chosen model is loaded once, re-discovered, and unloaded
+  again (unless it was already loaded or is your current model). If every
+  model is already discovered, it just says so. This command takes no
+  arguments.
+- **`/llama-swap-reprobe <modelId>`** — Force llama-swap to re-probe one
+  known model: unload → load → rediscover → unload, then report its new
+  efforts and context. The ID is validated by discovery first, so an
+  unknown ID is reported and never loaded. Use this after changing a
+  model's start command in llama-swap's `config.yaml` (new GGUF,
+  `--ctx-size`, chat template), since cached autodetection only refreshes
+  on the next load.
+- **`/llama-swap-context <modelId>`** — Show one model's context size.
+  If the server already reports one, it just reports it. If none is
+  reported, it asks for confirmation, then loads the model once,
+  re-discovers, and unloads it again (same keep-loaded rules as the load
+  prompt) so the real size is set in pi. Unknown IDs are reported, not
+  loaded.
+
+## Overriding one model
+
+`models.json` `modelOverrides` under the provider's own section apply on top
+of discovery. To alias efforts for a non-autodetect upstream (e.g. Strata),
+set both `reasoning: true` and a `thinkingLevelMap` — a map alone does not
+re-enable reasoning:
+
+```json
+{
+  "providers": {
+    "llama-swap": {
+      "modelOverrides": {
+        "Qwen3.8-Flash-Next": {
+          "reasoning": true,
+          "thinkingLevelMap": {
+            "off": null,
+            "minimal": null,
+            "low": "low",
+            "medium": "medium",
+            "high": "high",
+            "xhigh": "high",
+            "max": "high"
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+## Troubleshooting
+
+Full troubleshooting and FAQ (including pinning `capabilities` for
+non-autodetect upstreams like Strata):
+[docs/troubleshooting.md](docs/troubleshooting.md).
+
+- **No `llama-swap` models in `/model`.** Check the server is up:
+  `curl -s http://localhost:8080/v1/models`. Run `/llama-swap-refresh` after
+  restarting it. With `LLAMA_SWAP_VERBOSE=1` the extension logs discovery
+  failures to stderr. A down server never blocks pi — the provider just stays
+  empty until the next refresh.
+- **A model shows the fallback context (128k) and no thinking levels.** It has
+  never been loaded, so llama-swap has no metadata for it yet. Run
+  `/llama-swap-context <modelId>` (it asks before loading once), or select
+  the model and send a prompt — the first load enriches it permanently.
+- **`/thinking` offers fewer levels than expected.** That is the server
+  reporting only those efforts; the extension never invents levels. If the
+  server is wrong (e.g. you pinned `capabilities.reasoning_efforts` in
+  llama-swap's `config.yaml`), the next refresh picks it up and notifies.
+- **A model still offers no reasoning after loading (Strata etc.).**
+  Non-autodetect upstreams never report efforts. Add a `modelOverrides`
+  entry under the `llama-swap` provider (see above).
+- **`off` does not disable thinking.** By design: no disabling value has
+  been verified against llama-server, so `off` is hidden rather than mapped
+  to a guess. If you know the correct value for your upstream, set it via
+  a `modelOverrides` `thinkingLevelMap`.
+
+## Development
+
+```bash
+npm install
+npm test        # node:test, no network
+npm run typecheck
+```
+
+See [docs/development.md](docs/development.md) for testing guidance and
+the manual acceptance checklist.
+
+## Documentation
+
+- [How it works](docs/how-it-works.md) — lifecycle, effort extraction,
+  first-load enrichment, load prompt, refresh scenarios.
+- [Configuration](docs/configuration.md) — config file, env vars,
+  instances, `models.json` overrides, migration.
+- [Troubleshooting & FAQ](docs/troubleshooting.md) — common problems,
+  non-autodetect upstreams (Strata), pinning `capabilities`.
+- [Development](docs/development.md) — testing, manual acceptance,
+  publishing.
+- [Contributing](CONTRIBUTING.md) — ground rules, setup, how to propose
+  a change.
+- [`AGENTS.md`](AGENTS.md) — engineering standards for contributors.
+
+## Credits
+
+Inspired by [`@sidshaytay/pi-llama-swap`](https://www.npmjs.com/package/@sidshaytay/pi-llama-swap) by Sid Shaytay — the original pi extension that discovers llama-swap models and registers them as a provider. Thanks to Sid for the idea. This project is a separate implementation built around that concept: it keeps the same config/env-var conventions for migration and adds server-reported `thinkingLevelMap` generation, real context sizes, and consent-gated enrichment.

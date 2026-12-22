@@ -1,0 +1,275 @@
+/**
+ * Tests for src/config.ts — env > config file > defaults, normalization.
+ *
+ * Cases to cover (from AGENTS.md "Pi API decisions" and docs/configuration.md):
+ *  - env vars override the settings.json "llama-swap" section
+ *  - baseUrl normalization: trailing slash stripped; trailing /v1 rejected
+ *    (fall back to default, not guessed)
+ *  - instances array in file defines structure; env vars do not apply then
+ *  - missing/malformed settings.json → defaults, never throws
+ *  - duplicate provider IDs rejected; one bad instance does not sink others
+ *  - PI_CODING_AGENT_DIR honored when resolving settings.json
+ */
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DEFAULT_EXCLUDE_PATTERN, loadConfig, normalizeInstance } from "../src/config.ts";
+
+function tempAgentDir(settings?: unknown): string {
+  const dir = mkdtempSync(join(tmpdir(), "pi-better-llama-swap-config-"));
+  if (settings !== undefined) {
+    writeFileSync(join(dir, "settings.json"), typeof settings === "string" ? settings : JSON.stringify(settings));
+  }
+  return dir;
+}
+
+test("loadConfig falls back to defaults on missing settings", () => {
+  const config = loadConfig({ env: {}, agentDir: tempAgentDir() });
+  assert.equal(config.instances.length, 1);
+  assert.equal(config.instances[0].baseUrl, "http://localhost:8080");
+  assert.equal(config.instances[0].provider, "llama-swap");
+  assert.equal(config.instances[0].apiKey, "llama-server");
+  assert.equal(config.contextWindowFallback, 128_000);
+  assert.equal(config.maxTokensFallback, 32_768);
+  assert.equal(config.fetchTimeoutMs, 10_000);
+  assert.equal(config.loadTimeoutMs, 300_000);
+  assert.equal(config.promptLoad, true);
+  assert.equal(config.verbose, false);
+});
+
+test("loadConfig falls back to defaults on malformed settings", () => {
+  const config = loadConfig({ env: {}, agentDir: tempAgentDir("{ not json") });
+  assert.equal(config.instances[0].baseUrl, "http://localhost:8080");
+  assert.equal(config.contextWindowFallback, 128_000);
+});
+
+test("loadConfig reads flat fields from the settings file", () => {
+  const config = loadConfig({
+    env: {},
+    agentDir: tempAgentDir({
+      "llama-swap": { url: "http://file:9000/", provider: "file-prov", apiKey: "file-key", contextWindow: 111, maxTokens: 222 },
+    }),
+  });
+  assert.equal(config.instances[0].baseUrl, "http://file:9000");
+  assert.equal(config.instances[0].provider, "file-prov");
+  assert.equal(config.instances[0].apiKey, "file-key");
+  assert.equal(config.contextWindowFallback, 111);
+  assert.equal(config.maxTokensFallback, 222);
+});
+
+test("loadConfig prefers env vars over the settings file", () => {
+  const config = loadConfig({
+    env: {
+      LLAMA_SWAP_URL: "http://env:8000/",
+      LLAMA_SWAP_PROVIDER: "env-prov",
+      LLAMA_SWAP_API_KEY: "env-key",
+      LLAMA_SWAP_CONTEXT_WINDOW: "999",
+      LLAMA_SWAP_MAX_TOKENS: "888",
+      LLAMA_SWAP_TIMEOUT_MS: "777",
+      LLAMA_SWAP_LOAD_TIMEOUT_MS: "424242",
+      LLAMA_SWAP_VERBOSE: "1",
+      LLAMA_SWAP_PROMPT_LOAD: "0",
+    },
+    agentDir: tempAgentDir({
+      "llama-swap": { url: "http://file:9000", provider: "file-prov", apiKey: "file-key", contextWindow: 111, maxTokens: 222, timeoutMs: 333, loadTimeoutMs: 123, promptLoad: true },
+    }),
+  });
+  assert.equal(config.instances[0].baseUrl, "http://env:8000");
+  assert.equal(config.instances[0].provider, "env-prov");
+  assert.equal(config.instances[0].apiKey, "env-key");
+  assert.equal(config.contextWindowFallback, 999);
+  assert.equal(config.maxTokensFallback, 888);
+  assert.equal(config.fetchTimeoutMs, 777);
+  assert.equal(config.loadTimeoutMs, 424242);
+  assert.equal(config.verbose, true);
+  assert.equal(config.promptLoad, false);
+});
+
+test("normalizeInstance strips trailing slash and rejects /v1 suffix", () => {
+  assert.equal(normalizeInstance({ url: "http://localhost:8080/" })?.baseUrl, "http://localhost:8080");
+  assert.equal(normalizeInstance({ url: "http://localhost:8080/v1" }), null);
+  assert.equal(normalizeInstance({ url: "http://localhost:8080/v1/" }), null);
+  assert.equal(normalizeInstance({ url: "not a url" }), null);
+  assert.equal(normalizeInstance(null), null);
+});
+
+test("loadConfig uses instances from the file and ignores env vars", () => {
+  const config = loadConfig({
+    env: { LLAMA_SWAP_URL: "http://ignored:1", LLAMA_SWAP_PROVIDER: "ignored" },
+    agentDir: tempAgentDir({
+      "llama-swap": {
+        instances: [
+          { url: "http://a:1/", provider: "a" },
+          { url: "http://b:2", provider: "b", apiKey: "k2" },
+        ],
+      },
+    }),
+  });
+  assert.equal(config.instances.length, 2);
+  assert.equal(config.instances[0].baseUrl, "http://a:1");
+  assert.equal(config.instances[0].apiKey, "llama-server");
+  assert.equal(config.instances[1].provider, "b");
+  assert.equal(config.instances[1].apiKey, "k2");
+});
+
+test("loadConfig reads loadTimeoutMs from the file only when instances are present", () => {
+  const config = loadConfig({
+    env: { LLAMA_SWAP_LOAD_TIMEOUT_MS: "999999" },
+    agentDir: tempAgentDir({
+      "llama-swap": {
+        instances: [{ url: "http://a:1", provider: "a" }],
+        loadTimeoutMs: 60_000,
+      },
+    }),
+  });
+  assert.equal(config.loadTimeoutMs, 60_000);
+});
+
+test("loadConfig resolves maxParallelLoads with env > file > default, clamped to 1-4", () => {
+  const defaults = loadConfig({ env: {}, agentDir: tempAgentDir({}) });
+  assert.equal(defaults.maxParallelLoads, 1);
+
+  const fromFile = loadConfig({
+    env: {},
+    agentDir: tempAgentDir({ "llama-swap": { maxParallelLoads: 3 } }),
+  });
+  assert.equal(fromFile.maxParallelLoads, 3);
+
+  const envWins = loadConfig({
+    env: { LLAMA_SWAP_MAX_PARALLEL_LOADS: "2" },
+    agentDir: tempAgentDir({ "llama-swap": { maxParallelLoads: 3 } }),
+  });
+  assert.equal(envWins.maxParallelLoads, 2);
+
+  const clamped = loadConfig({
+    env: { LLAMA_SWAP_MAX_PARALLEL_LOADS: "99" },
+    agentDir: tempAgentDir({}),
+  });
+  assert.equal(clamped.maxParallelLoads, 4);
+
+  const invalid = loadConfig({
+    env: { LLAMA_SWAP_MAX_PARALLEL_LOADS: "0" },
+    agentDir: tempAgentDir({}),
+  });
+  assert.equal(invalid.maxParallelLoads, 1);
+});
+
+test("loadConfig reads maxParallelLoads from the file only when instances are present", () => {
+  const config = loadConfig({
+    env: { LLAMA_SWAP_MAX_PARALLEL_LOADS: "4" },
+    agentDir: tempAgentDir({
+      "llama-swap": {
+        instances: [{ url: "http://a:1", provider: "a" }],
+        maxParallelLoads: 2,
+      },
+    }),
+  });
+  assert.equal(config.maxParallelLoads, 2);
+});
+
+test("loadConfig rejects duplicate provider IDs without sinking others", () => {
+  const config = loadConfig({
+    env: {},
+    agentDir: tempAgentDir({
+      "llama-swap": {
+        instances: [
+          { url: "http://a:1", provider: "dup" },
+          { url: "http://bad:1/v1", provider: "bad" },
+          { url: "http://c:3", provider: "dup" },
+          { url: "http://d:4", provider: "d" },
+        ],
+      },
+    }),
+  });
+  assert.deepEqual(
+    config.instances.map((instance) => instance.provider),
+    ["dup", "d"],
+  );
+});
+
+test("loadConfig honors PI_CODING_AGENT_DIR", () => {
+  const dir = tempAgentDir({ "llama-swap": { url: "http://via-env-dir:1234" } });
+  const config = loadConfig({ env: { PI_CODING_AGENT_DIR: dir } });
+  assert.equal(config.instances[0].baseUrl, "http://via-env-dir:1234");
+});
+
+test("loadConfig ignores invalid env numbers and falls back", () => {
+  const config = loadConfig({
+    env: { LLAMA_SWAP_CONTEXT_WINDOW: "not-a-number", LLAMA_SWAP_TIMEOUT_MS: "-5", LLAMA_SWAP_LOAD_TIMEOUT_MS: "-1" },
+    agentDir: tempAgentDir({ "llama-swap": { contextWindow: 4242 } }),
+  });
+  assert.equal(config.contextWindowFallback, 4242);
+  assert.equal(config.fetchTimeoutMs, 10_000);
+  assert.equal(config.loadTimeoutMs, 300_000);
+});
+
+test("loadConfig rejects invalid timeout values without breaking precedence", () => {
+  const flat = loadConfig({
+    env: {
+      LLAMA_SWAP_TIMEOUT_MS: "0.5",
+      LLAMA_SWAP_LOAD_TIMEOUT_MS: "100000000000000000000",
+    },
+    agentDir: tempAgentDir({
+      "llama-swap": { timeoutMs: 1234, loadTimeoutMs: 5678 },
+    }),
+  });
+  assert.equal(flat.fetchTimeoutMs, 1234);
+  assert.equal(flat.loadTimeoutMs, 5678);
+
+  const instances = loadConfig({
+    env: {},
+    agentDir: tempAgentDir({
+      "llama-swap": {
+        instances: [{ url: "http://a:1" }],
+        timeoutMs: 0.5,
+        fetchTimeoutMs: 2_147_483_648,
+        loadTimeoutMs: 1.5,
+      },
+    }),
+  });
+  assert.equal(instances.fetchTimeoutMs, 10_000);
+  assert.equal(instances.loadTimeoutMs, 300_000);
+
+  const boundary = loadConfig({
+    env: { LLAMA_SWAP_TIMEOUT_MS: "2147483647" },
+    agentDir: tempAgentDir(),
+  });
+  assert.equal(boundary.fetchTimeoutMs, 2_147_483_647);
+});
+
+test("loadConfig falls back to the default instance for a malformed instances list", () => {
+  const config = loadConfig({
+    env: {},
+    agentDir: tempAgentDir({ "llama-swap": { instances: "nope" } }),
+  });
+  assert.equal(config.instances.length, 1);
+  assert.equal(config.instances[0].baseUrl, "http://localhost:8080");
+  const empty = loadConfig({
+    env: {},
+    agentDir: tempAgentDir({ "llama-swap": { instances: [] } }),
+  });
+  assert.equal(empty.instances.length, 1);
+  assert.equal(empty.instances[0].provider, "llama-swap");
+});
+
+test("loadConfig ignores an invalid LLAMA_SWAP_EXCLUDE regex", () => {
+  const config = loadConfig({
+    env: { LLAMA_SWAP_EXCLUDE: "(" },
+    agentDir: tempAgentDir(),
+  });
+  assert.equal(config.excludePattern, DEFAULT_EXCLUDE_PATTERN);
+});
+
+test("loadConfig parses boolean env flags and requires booleans in the file", () => {
+  assert.equal(
+    loadConfig({ env: { LLAMA_SWAP_PROMPT_LOAD: "false" }, agentDir: tempAgentDir() }).promptLoad,
+    false,
+  );
+  assert.equal(
+    loadConfig({ env: {}, agentDir: tempAgentDir({ "llama-swap": { promptLoad: "false" } }) }).promptLoad,
+    true,
+  );
+});
