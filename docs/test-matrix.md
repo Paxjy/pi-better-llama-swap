@@ -121,7 +121,7 @@ a row is covered on inference.
 | E19 | Parallel load of 2+ (live UI) | Isolated | Both load concurrently, order preserved | ✅ | Verified: both chat POSTs precede any refresh/unload in stub log |
 | E20 | Dialog dismissed / 120s timeout (live UI) | Isolated | Falls back to skip/default with notice | ⚠️ | Escape dismissal verified (skip + notice); the 120s auto-timeout itself was not waited out |
 | E21 | Pre-check failure during enrichment (live) | Isolated | Probe skipped with warning | ❌ | `isolated-pi.sh ui` + `POST /__set-mode {"mode":"http500"}` then load |
-| E22 | Still-bare after load (non-autodetect) | Live | Hint to pin `capabilities` / override | ⚠️ | `isEnrichedEntry` unit-tested; notification path (`extensions/pi-better-llama-swap.ts`) has no unit test; live Strata outage blocked prior attempt |
+| E22 | Still-bare after load (non-autodetect) | Live | Hint to pin `capabilities` / override | ⚠️ | `isEnrichedEntry` unit-tested; notification path (`extensions/index.ts`) has no unit test; live Strata outage blocked prior attempt |
 
 ## F. Registration / refresh bookkeeping
 
@@ -136,7 +136,7 @@ a row is covered on inference.
 | F7 | Unknown provider | Unit | Error outcome, no throw | ✅ | `test/register.test.ts` |
 | F8 | Server down at startup | Unit | Empty provider registered, no throw | ✅ | `test/register.test.ts` |
 | F9 | First refresh is baseline | Unit | No new-ID prompt, no change notifications | ✅ | `test/register.test.ts` (implicit) |
-| F10 | Prompted once per model per instance | Live | No re-prompt within one session | ⚠️ | `promptedIds` logic only in `extensions/pi-better-llama-swap.ts` (no UI test); live gap |
+| F10 | Prompted once per model per instance | Live | No re-prompt within one session | ⚠️ | `promptedIds` logic only in `extensions/index.ts` (no UI test); live gap |
 | F11 | `session_start` refresh + notifications | Live | Refresh, drain changes, prompt new IDs | ⚠️ | Partially verified via `/llama-swap-context`; new-ID prompt not live-tested |
 | F12 | Multi-instance state independence | Unit | One down instance doesn't affect the other | ✅ | `test/register.test.ts`: 503 on one instance, healthy instance registers and re-registers |
 

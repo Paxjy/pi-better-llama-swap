@@ -10,7 +10,7 @@ mistaken for released code. Then read the runtime in dependency order:
 
 1. `types.ts` → `config.ts` → `discover.ts` → `efforts.ts` → `models.ts`
 2. `load.ts` → `enrich.ts` → `register.ts`
-3. `extensions/pi-better-llama-swap.ts`
+3. `extensions/index.ts`
 4. Tests and fixtures
 5. Documentation and manual acceptance status
 
@@ -24,7 +24,7 @@ types → config → discover → efforts → models → load → enrich → reg
 
 ```text
 pi loads package.json
-  → extensions/pi-better-llama-swap.ts factory
+  → extensions/index.ts factory
     → loadConfig()
     → registerProviders()
       → discoverModelsDetailed()       GET /v1/models
@@ -91,7 +91,7 @@ pi loads package.json
 
 ### Runtime source
 
-- [extensions/pi-better-llama-swap.ts](../extensions/pi-better-llama-swap.ts): extension factory, provider
+- [extensions/index.ts](../extensions/index.ts): extension factory, provider
   setup, commands, `session_start`, dialogs, batch wiring,
   notifications, and status UI.
 - [src/types.ts](../src/types.ts): raw server entries, instance/resolved

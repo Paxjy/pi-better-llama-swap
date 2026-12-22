@@ -78,7 +78,7 @@ Key points:
 - **One provider per instance.** Re-registering replaces the provider with the
   same ID, so refreshes are idempotent. Hand-maintained `models.json`
   `modelOverrides` apply on top of whatever discovery returns.
-- **Pure logic in `src/`**, pi-facing wiring in `extensions/pi-better-llama-swap.ts` and
+- **Pure logic in `src/`**, pi-facing wiring in `extensions/index.ts` and
   `src/register.ts`. No runtime dependencies; Node built-ins + `fetch` only.
 
 ## Context sizes

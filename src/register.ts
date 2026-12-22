@@ -1,6 +1,6 @@
 /**
  * pi-facing registration: turn a ResolvedConfig into `pi.registerProvider`
- * calls. This is the only module (besides `extensions/pi-better-llama-swap.ts`) allowed to
+ * calls. This is the only module (besides `extensions/index.ts`) allowed to
  * import pi types.
  *
  * Rules:
@@ -15,7 +15,7 @@
  *  - Re-registration must be idempotent (pi replaces a provider with the
  *    same ID), but re-registering does NOT re-run `refreshModels`.
  *  - Returns a handle exposing per-instance refresh state so
- *    `extensions/pi-better-llama-swap.ts` can notify on `session_start` / command handlers.
+ *    `extensions/index.ts` can notify on `session_start` / command handlers.
  */
 
 import type { ExtensionAPI, ProviderConfig } from "@earendil-works/pi-coding-agent";

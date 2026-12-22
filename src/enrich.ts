@@ -5,7 +5,7 @@
  * `refresh` functions, so the decision matrix can be unit-tested with
  * fakes and no network. The actual HTTP calls live in `src/load.ts` and
  * `src/discover.ts`; this module only decides *which* of them run and in
- * what order. `extensions/pi-better-llama-swap.ts` wires it to the real handle.
+ * what order. `extensions/index.ts` wires it to the real handle.
  *
  * Rules (see AGENTS.md "New-model load prompt"):
  *  - Enrichment: load once → rediscover → unload again, unless the model

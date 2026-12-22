@@ -424,4 +424,4 @@ already discovered.
 | `src/efforts.ts` | Effort extraction + `thinkingLevelMap` construction (pure) |
 | `src/models.ts` | llama-swap entry → pi model mapping (pure) |
 | `src/register.ts` | pi-facing: config → `pi.registerProvider` calls |
-| `extensions/pi-better-llama-swap.ts` | Extension entry: factory, commands, `session_start` |
+| `extensions/index.ts` | Extension entry: factory, commands, `session_start` |

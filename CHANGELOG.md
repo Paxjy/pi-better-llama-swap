@@ -2,6 +2,14 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.1.1] - 2026-12-22
+
+- Revert the entry rename in 0.1.0 (`extensions/pi-better-llama-swap.ts` →
+  `extensions/index.ts`). Pi derives the loaded-resources label from the
+  entry path and special-cases `index.ts`, so the renamed entry displayed
+  as `pi-better-llama-swap:pi-better-llama-swap.ts`; `index.ts` displays
+  cleanly as `pi-better-llama-swap`.
+
 ## [0.1.0] - 2026-12-22
 
 Initial release. Inspired by `@sidshaytay/pi-llama-swap` — thanks to Sid

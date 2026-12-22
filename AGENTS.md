@@ -52,7 +52,7 @@ relying on them.
 │   └── development.md     # testing, manual acceptance, publishing
 ├── package.json       # pi package manifest (see "Packaging" below)
 ├── extensions/
-│   └── pi-better-llama-swap.ts  # extension entry: factory, registration, commands (thin wiring)
+│   └── index.ts       # extension entry: factory, registration, commands (thin wiring)
 ├── src/
 │   ├── types.ts       # shared types only: raw /v1/models shape, resolved config
 │   ├── config.ts      # config file + env loading, validation, precedence
@@ -79,7 +79,7 @@ relying on them.
 
 Keep `src/` pure and pi-free where possible (no `ExtensionAPI` imports in `types.ts`,
 `config.ts`, `discover.ts`, `efforts.ts`, `models.ts`) so the logic is unit-testable without pi.
-Only `extensions/pi-better-llama-swap.ts` and `src/register.ts` may import pi types.
+Only `extensions/index.ts` and `src/register.ts` may import pi types.
 
 ### Adding new files
 
@@ -89,7 +89,7 @@ that does not fit an existing module (e.g. a new pure concern deserves its own `
 and its own `test/` file). When adding one, all of the following apply:
 
 - Place it in the right layer: pure logic in `src/`, pi-facing wiring in `register.ts` or
-  `extensions/pi-better-llama-swap.ts`, tests in `test/` mirroring the module name. No loose helper files in
+  `extensions/index.ts`, tests in `test/` mirroring the module name. No loose helper files in
   the repo root (docs and manifests only).
 - Keep the purity rules: new `src/` modules stay pi-free unless they are explicitly the
   pi-facing layer.
@@ -226,7 +226,7 @@ and its own `test/` file). When adding one, all of the following apply:
 ## Packaging & workflow
 
 - `package.json`: name `pi-better-llama-swap`, `"type": "module"`, `engines.node >= 22.19`,
-  `pi.extensions: ["./extensions/pi-better-llama-swap.ts"]`, `files` limited to `extensions/`, `src/`, `README.md`,
+  `pi.extensions: ["./extensions/index.ts"]`, `files` limited to `extensions/`, `src/`, `README.md`,
   `LICENSE`. Semver; keep a `CHANGELOG.md` from the first release.
 - Before editing user config (`~/.pi/agent/settings.json`, `models.json`), back it up with a
   timestamp suffix. `@sidshaytay/pi-llama-swap` **will be removed** once this extension is ready
@@ -270,7 +270,7 @@ bare. The extension may offer to load it — but only with explicit user consent
   replacement), whether or not the user says yes.
 - **Prompting happens only in `session_start` / command handlers** (they have
   `ctx.ui.select`/`confirm`; `refreshModels` does not). The prompt is two-step
-  (see `extensions/pi-better-llama-swap.ts:selectAndEnrich`): first *which* models — load all,
+  (see `extensions/index.ts:selectAndEnrich`): first *which* models — load all,
   choose individually (one `confirm` per model), or skip all — then, for two or
   more, *how* — sequential vs parallel. All dialogs, including per-model
   confirms, auto-dismiss after 120s (skip all / configured default, with a

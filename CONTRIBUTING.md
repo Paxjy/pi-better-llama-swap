@@ -43,7 +43,7 @@ The non-negotiables, in one place (full versions in `AGENTS.md`):
 - **No runtime dependencies, no build step.** Host-provided packages
   (`@earendil-works/*`, `typebox`) stay out of `dependencies`.
 - **Purity boundaries.** Only `src/register.ts` and
-  `extensions/pi-better-llama-swap.ts` may import pi types. Everything else in `src/`
+  `extensions/index.ts` may import pi types. Everything else in `src/`
   is pi-free and unit-testable. Strict TypeScript, no `any` — use
   `unknown` plus type guards for untrusted JSON.
 - **No secrets in code, logs, or commits.** `apiKey` is a literal dummy
@@ -77,7 +77,7 @@ To try the extension live, install it into pi with
 - **New files need a reason.** A new file is justified when it carries
   one clear responsibility that does not fit an existing module. Put
   pure logic in `src/`, pi-facing wiring in `register.ts` or
-  `extensions/pi-better-llama-swap.ts`, tests in `test/` mirroring the module name.
+  `extensions/index.ts`, tests in `test/` mirroring the module name.
   Update the layout diagram in `AGENTS.md` in the same commit, and add
   tests for new pure logic.
 - **Tests come with the change.** Use Node's built-in `node:test` only.

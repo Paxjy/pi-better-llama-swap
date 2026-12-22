@@ -1,6 +1,6 @@
 {
   "name": "pi-better-llama-swap",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Pi extension that auto-discovers llama-swap models and generates per-model thinkingLevelMap from server-reported reasoning efforts.",
   "keywords": ["pi", "llama-swap", "llama.cpp", "openai", "models", "reasoning", "thinking-levels"],
   "type": "module",
@@ -16,7 +16,7 @@
     "node": ">=22.19"
   },
   "pi": {
-    "extensions": ["./extensions/pi-better-llama-swap.ts"]
+    "extensions": ["./extensions/index.ts"]
   },
   "files": [
     "extensions/",
