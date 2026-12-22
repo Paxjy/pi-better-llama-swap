@@ -18,10 +18,9 @@
  *    entries are not offered.
  *  - `xhigh` / `max` are opt-in: included only when the server reports them.
  *  - No effort data at all → `reasoning: false`, no map (see `toPiModel`).
- *  - `off` is mapped to a disabling value only when
- *    `capabilities.thinking.types.disabled.supported === true` AND the
- *    disabling word has been verified live against llama-server. Until
- *    verified, set `off: null` rather than guess.
+ *  - `off` is always `null`: no disabling value has been verified live
+ *    against llama-server, so never guess one — not even when the server
+ *    reports "off" or `capabilities.thinking.types.disabled.supported`.
  */
 
 import {
@@ -34,8 +33,6 @@ import {
 export interface EffortSet {
   /** e.g. `["low", "medium", "high", "xhigh"]`. */
   supported: string[];
-  /** Whether the server reports thinking can be disabled. */
-  thinkingDisableable: boolean;
 }
 
 type RawRecord = Record<string, unknown>;
@@ -57,14 +54,6 @@ function recordField(value: unknown, key: string): RawRecord | null {
   if (!isRecord(value)) return null;
   const field = value[key];
   return isRecord(field) ? field : null;
-}
-
-function thinkingDisableable(entry: LlamaSwapModelEntry): boolean {
-  const capabilities = recordField(entry, "capabilities");
-  const thinking = recordField(capabilities, "thinking");
-  const types = recordField(thinking, "types");
-  const disabled = recordField(types, "disabled");
-  return disabled?.supported === true;
 }
 
 function fromReasoning(entry: LlamaSwapModelEntry): string[] | null {
@@ -120,7 +109,7 @@ export function extractEfforts(entry: LlamaSwapModelEntry): EffortSet | null {
     fromMeta(entry) ??
     fromReasoningOptions(entry);
   if (!supported) return null;
-  return { supported, thinkingDisableable: thinkingDisableable(entry) };
+  return { supported };
 }
 
 /**
@@ -137,7 +126,12 @@ export function buildThinkingLevelMap(
 
   const map: Partial<Record<PiThinkingLevel, string | null>> = {};
   for (const level of PI_THINKING_LEVELS) {
-    if (supported.has(level)) {
+    if (level === "off") {
+      // Always hidden: no disabling value has been verified live against
+      // llama-server, so identity-mapping "off" would guess one. Even a
+      // server-reported "off" stays null until verification.
+      map[level] = null;
+    } else if (supported.has(level)) {
       map[level] = level;
     } else if (level === "xhigh" || level === "max") {
       // Opt-in levels stay omitted when unsupported.

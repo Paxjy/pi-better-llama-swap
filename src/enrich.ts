@@ -260,6 +260,10 @@ export async function reprobeModel(
     const outcome = await deps.refresh(deps.signal);
     refreshError = outcome.error;
     models = outcome.models;
+  } catch (error) {
+    // A throwing refresh must not skip the cleanup unload or propagate
+    // into the command handler (mirrors enrichModel's containment).
+    refreshError = error instanceof Error ? error.message : "unknown error";
   } finally {
     unloadOk = await attemptUnload();
   }

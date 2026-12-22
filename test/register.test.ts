@@ -247,6 +247,37 @@ test("refreshInstance reports unknown providers without throwing", async () => {
   }
 });
 
+test("concurrent refreshInstance calls are serialized per instance", async () => {
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const restore = stubFetch(async () => {
+    inFlight += 1;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    inFlight -= 1;
+    return jsonResponse(FIXTURE);
+  });
+  try {
+    const { pi, registrations } = fakePi();
+    const handle = await registerProviders(pi, CONFIG);
+    maxInFlight = 0; // ignore the initial discovery
+    const [first, second] = await Promise.all([
+      handle.refreshInstance(CONFIG.instances[0]),
+      handle.refreshInstance(CONFIG.instances[0]),
+    ]);
+    // Without serialization both discoveries overlap and both diff
+    // against the same stale signatures.
+    assert.equal(maxInFlight, 1);
+    assert.equal(first.error, null);
+    assert.equal(second.error, null);
+    assert.equal(first.models.length, 5);
+    assert.equal(second.models.length, 5);
+    assert.equal(registrations.length, 3); // initial + one re-registration each
+  } finally {
+    restore();
+  }
+});
+
 test("multi-instance state is independent when one instance is down", async () => {
   const restore = stubFetch((url) =>
     url.includes("down.example") ? new Response("down", { status: 503 }) : jsonResponse(FIXTURE),

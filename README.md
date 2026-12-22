@@ -164,6 +164,8 @@ without a trailing slash (trailing slashes are stripped).
 | Max-tokens fallback | `maxTokens` | `LLAMA_SWAP_MAX_TOKENS` | `32768` |
 | Exclude regex (model IDs to hide) | `exclude` | `LLAMA_SWAP_EXCLUDE` | embedding/TTS/image families |
 | Fetch timeout (ms) | `timeoutMs` | `LLAMA_SWAP_TIMEOUT_MS` | `10000` |
+| Enrichment load timeout (ms) | `loadTimeoutMs` | `LLAMA_SWAP_LOAD_TIMEOUT_MS` | `300000` |
+| Max parallel enrichment loads | `maxParallelLoads` | `LLAMA_SWAP_MAX_PARALLEL_LOADS` | `1` |
 | Verbose debug logging | `verbose` | `LLAMA_SWAP_VERBOSE=1` | `false` |
 | Ask before loading new models | `promptLoad` | `LLAMA_SWAP_PROMPT_LOAD=0` | `true` |
 

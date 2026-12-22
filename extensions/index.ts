@@ -47,7 +47,12 @@ function formatChange(change: EffortChange): string {
 export default async function (pi: ExtensionAPI): Promise<void> {
   let config: ResolvedConfig;
   try {
-    config = loadConfig();
+    // Config warnings (invalid URL, duplicate provider, bad regex) must
+    // reach the user — loadConfig's log defaults to a no-op. Not gated on
+    // verbose: a config mistake is a user-visible problem, not debug noise.
+    config = loadConfig({
+      log: (message) => console.error(`[pi-better-llama-swap] ${message}`),
+    });
   } catch {
     // loadConfig is designed to fall back to defaults; if it ever throws,
     // still register the commands so the user gets a visible error.
@@ -76,22 +81,6 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     handle = null;
   }
 
-  function notifyWithThrottle(
-    ctx: ExtensionContext,
-    state: InstanceState,
-    message: string,
-    type: "info" | "warning" | "error",
-  ): void {
-    const key = `${type}:${message}`;
-    const now = Date.now();
-    if (state.lastNotificationKey === key && now - state.lastNotificationAt < NOTIFICATION_THROTTLE_MS) {
-      return;
-    }
-    state.lastNotificationKey = key;
-    state.lastNotificationAt = now;
-    ctx.ui.notify(message, type);
-  }
-
   function drainChanges(ctx: ExtensionContext, state: InstanceState): void {
     if (state.pendingChanges.length === 0) return;
     const changes = state.pendingChanges.splice(0);
@@ -100,7 +89,11 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     }
   }
 
-  // Wording lives in the pure src/notify.ts; this only applies the throttle.
+  // Wording lives in the pure src/notify.ts; this applies the throttle.
+  // Throttle by outcome *state* (error / empty / ok), not by message text:
+  // HTTP 500 → ECONNREFUSED is still the same failure state and must not
+  // re-notify, while a recovery (or a new failure after recovery) must
+  // notify immediately. Within a state, re-notify only after the window.
   function notifyOutcome(ctx: ExtensionContext, state: InstanceState): void {
     const notice = outcomeNotice({
       provider: state.instance.provider,
@@ -109,7 +102,21 @@ export default async function (pi: ExtensionAPI): Promise<void> {
       lastModelCount: state.lastModelCount,
       hasBaseline: state.hasBaseline,
     });
-    if (notice) notifyWithThrottle(ctx, state, notice.message, notice.type);
+    if (!notice) {
+      state.lastOutcomeCategory = "ok";
+      return;
+    }
+    const category = state.lastError ? "error" : "empty";
+    const now = Date.now();
+    if (
+      state.lastOutcomeCategory === category &&
+      now - state.lastOutcomeAt < NOTIFICATION_THROTTLE_MS
+    ) {
+      return;
+    }
+    state.lastOutcomeCategory = category;
+    state.lastOutcomeAt = now;
+    ctx.ui.notify(notice.message, notice.type);
   }
 
   /**
@@ -445,17 +452,33 @@ export default async function (pi: ExtensionAPI): Promise<void> {
         ctx.ui.notify("Usage: /llama-swap-reprobe <modelId>", "error");
         return;
       }
-      // Validate existence first (discovery only) — never load an unknown ID.
-      const outcomes = await handle.refreshAll(ctx.signal);
-      const found = outcomes.flatMap((outcome) => {
-        const state = handle?.getState(outcome.instance.provider);
-        return state ? state.models.map((model) => ({ state, model })) : [];
-      }).find((entry) => entry.model.id === modelId);
-      if (!found) {
-        ctx.ui.notify(`llama-swap: unknown model "${modelId}"`, "error");
-        return;
+      // Validate existence first (discovery only) — never load an unknown
+      // ID. Use raw discovery, not state.models: a failed refresh preserves
+      // the last good catalog, so a removed model would still "validate"
+      // against stale state and get loaded anyway.
+      let state: InstanceState | undefined;
+      let sawDiscoveryError = false;
+      for (const candidate of handle.states.values()) {
+        const raw = await discoverModelsDetailed({
+          baseUrl: candidate.instance.baseUrl,
+          signal: ctx.signal,
+          timeoutMs: config.fetchTimeoutMs,
+          log: debugLog,
+        });
+        if (raw.error) {
+          sawDiscoveryError = true;
+          ctx.ui.notify(`${candidate.instance.provider}: ${raw.error}`, "error");
+          continue;
+        }
+        if (raw.entries.some((entry) => entry.id === modelId)) {
+          state = candidate;
+          break;
+        }
       }
-      const { state } = found;
+      if (!state && !sawDiscoveryError) {
+        ctx.ui.notify(`llama-swap: unknown model "${modelId}"`, "error");
+      }
+      if (!state) return;
       const activeHandle = handle;
       const result = await reprobeModel(
         {

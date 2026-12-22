@@ -337,10 +337,13 @@ test("reprobeModel still unloads when the refresh reports an error", async () =>
   assert.equal(result.unloadOk, true);
 });
 
-test("reprobeModel still unloads when the refresh throws", async () => {
+test("reprobeModel still unloads and reports when the refresh throws", async () => {
   const { deps, calls } = makeReprobeDeps({ refreshThrows: true });
-  await assert.rejects(() => reprobeModel(deps, "Stale-7B"), /refresh boom/);
+  const result = await reprobeModel(deps, "Stale-7B");
   assert.deepEqual(calls, ["unload:Stale-7B", "load:Stale-7B", "refresh", "unload:Stale-7B"]);
+  assert.equal(result.loaded, true);
+  assert.equal(result.refreshError, "refresh boom");
+  assert.equal(result.unloadOk, true);
 });
 
 test("enrichBatch runs sequentially with maxParallel 1 and reports progress", async () => {

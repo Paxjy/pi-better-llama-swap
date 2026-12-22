@@ -178,8 +178,10 @@ and its own `test/` file). When adding one, all of the following apply:
 - **Effort mapping invariants:**
   - Identity only: pi level `low` → provider `"low"`, etc. `xhigh`/`max` are opt-in — include
     them only when the server reports them.
-  - `reasoning: true` iff effort data was found or `capabilities.thinking.supported`; else
-    `reasoning: false` and no `thinkingLevelMap`.
+  - `reasoning: true` iff the effort set yields at least one pi level (i.e. a
+    `thinkingLevelMap` is built) or `capabilities.thinking.supported`; else
+    `reasoning: false` and no `thinkingLevelMap`. Effort words with no pi level
+    (e.g. only `"auto"`) do not turn reasoning on.
   - Mapping `off` to a disabling value is allowed only when `capabilities.thinking.types.disabled.supported`
     is true — and only after verifying live what disables thinking for llama-server
     (candidate: `"none"`). If unverified, set `off: null` rather than guess a disabling value.

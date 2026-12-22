@@ -130,7 +130,7 @@ test("discoverModels aborts when the caller signal fires", async () => {
   assert.equal(result.aborted, true);
 });
 
-test("discoverModels enforces the timeout", async () => {
+test("discoverModels enforces the timeout as a failure, not a caller abort", async () => {
   const result = await discoverModelsDetailed({
     baseUrl: "http://localhost:8080",
     timeoutMs: 10,
@@ -144,7 +144,10 @@ test("discoverModels enforces the timeout", async () => {
       }),
   });
   assert.deepEqual(result.entries, []);
-  assert.equal(result.aborted, true);
+  // A timeout also raises AbortError, but callers treat `aborted` as
+  // "caller cancelled, stay quiet" — timeouts must stay visible failures.
+  assert.equal(result.aborted, false);
+  assert.equal(result.error, "Discovery failed: timed out after 10ms");
 });
 
 test("discoverModels falls back safely for invalid timeout values", async () => {

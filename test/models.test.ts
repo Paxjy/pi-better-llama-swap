@@ -98,6 +98,17 @@ test("toPiModel disables reasoning when the server reports no efforts", () => {
   assert.ok(!("thinkingLevelMap" in model));
 });
 
+test("toPiModel disables reasoning when efforts have no pi levels", () => {
+  // "auto" is a real effort word, but with no pi level there is no
+  // thinkingLevelMap for /thinking to use — reasoning must stay off.
+  const model = toPiModel(
+    { id: "a", reasoning: { supported_efforts: ["auto"] } },
+    OPTIONS,
+  );
+  assert.equal(model.reasoning, false);
+  assert.ok(!("thinkingLevelMap" in model));
+});
+
 test("toPiModel enables reasoning from capabilities.thinking without a map", () => {
   const model = toPiModel({ id: "a", capabilities: { thinking: { supported: true } } }, OPTIONS);
   assert.equal(model.reasoning, true);

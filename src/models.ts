@@ -118,7 +118,11 @@ export function toPiModel(
     name: entry.id,
     input: inputFor(entry),
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    reasoning: efforts !== null || thinkingSupported(entry),
+    // Reasoning only when there is something to offer: a built map (at
+    // least one pi level) or explicit thinking support. Effort data with
+    // no pi levels (e.g. only "auto") must not turn reasoning on with
+    // no thinkingLevelMap for /thinking to use.
+    reasoning: thinkingLevelMap !== undefined || thinkingSupported(entry),
     ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
     contextWindow: contextWindowFor(entry, options),
     maxTokens: positiveNumber(options.maxTokensFallback) ?? 32_768,

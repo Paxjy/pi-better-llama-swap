@@ -5,9 +5,10 @@
  *
  * Rules:
  *  - Use `refreshModels` (live discovery) — never persist the catalog.
- *  - Pass `context.signal` into discovery; on any failure return `[]` and
- *    never throw. The `allowNetwork: false` phase serves the last successful
- *    discovery instead — pi-ai publishes whatever it is given there.
+ *  - Pass `context.signal` into discovery; on any failure serve the last
+ *    successful discovery (or `[]` if none yet) and never throw. The
+ *    `allowNetwork: false` phase serves the last successful discovery
+ *    instead — pi-ai publishes whatever it is given there.
  *  - `api: "openai-completions"`; provider-level `baseUrl` is the instance
  *    base URL WITH `/v1` appended (the OpenAI SDK appends `/chat/completions`).
  *    Discovery fetches the same `${root}/v1/models`. See AGENTS.md "Pi API
@@ -61,8 +62,15 @@ export interface InstanceState extends RefreshState {
   pendingChanges: EffortChange[];
   promptedIds: Set<string>;
   hasBaseline: boolean;
-  lastNotificationAt: number;
-  lastNotificationKey: string;
+  /** Last outcome category notified, for state-change throttling in
+   *  `extensions/index.ts`: only notify when the category changes
+   *  (healthy → error/empty or back) or the throttle window has elapsed. */
+  lastOutcomeCategory: "error" | "empty" | "ok" | null;
+  lastOutcomeAt: number;
+  /** Promise chain serializing `performRefresh` calls for this instance.
+   *  Concurrent refreshes (e.g. parallel `enrichBatch` members) must not
+   *  diff against the same stale signatures or re-register concurrently. */
+  refreshChain: Promise<unknown>;
 }
 
 export interface ProvidersHandle {
@@ -111,6 +119,25 @@ export async function registerProviders(
   };
   const states = new Map<string, InstanceState>();
 
+  /**
+   * Run `performRefresh` serialized per instance: each call starts only
+   * after the previous one for this state has settled, so concurrent
+   * refreshes (parallel enrichment, pi's own refresh racing a command)
+   * never diff against stale bookkeeping or re-register concurrently.
+   */
+  function serializedRefresh(
+    state: InstanceState,
+    signal: AbortSignal | undefined,
+    register: boolean,
+  ): Promise<RefreshOutcome> {
+    const run = state.refreshChain.then(() => performRefresh(state, signal, register));
+    state.refreshChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
   function makeRefreshCallback(
     state: InstanceState,
   ): NonNullable<ProviderConfig["refreshModels"]> {
@@ -121,11 +148,17 @@ export async function registerProviders(
       // the last successful discovery instead; the network phase (allowNetwork
       // true) refreshes live afterwards.
       if (!context.allowNetwork) return state.models;
-      const outcome = await performRefresh(state, context.signal, false);
-      // On failure (including aborts), keep /model populated with the last
-      // successful discovery instead of wiping it; lastError is still
-      // recorded for the throttled warning.
-      return outcome.error !== null ? state.models : outcome.models;
+      try {
+        const outcome = await serializedRefresh(state, context.signal, false);
+        // On failure (including aborts), keep /model populated with the last
+        // successful discovery instead of wiping it; lastError is still
+        // recorded for the throttled warning.
+        return outcome.error !== null ? state.models : outcome.models;
+      } catch {
+        // refreshModels must never throw (AGENTS.md hard constraint):
+        // serve the last good catalog instead of breaking pi's startup.
+        return state.models;
+      }
     };
   }
 
@@ -154,7 +187,8 @@ export async function registerProviders(
     });
     if (result.error !== null) {
       state.lastError = result.error;
-      state.lastModelCount = 0;
+      // Keep lastModelCount from the last success: /model still serves
+      // that catalog, and the count must not read as "zero models".
       return {
         instance: state.instance,
         models: [],
@@ -250,14 +284,15 @@ export async function registerProviders(
       hasBaseline: false,
       lastError: null,
       lastModelCount: 0,
-      lastNotificationAt: 0,
-      lastNotificationKey: "",
+      lastOutcomeCategory: null,
+      lastOutcomeAt: 0,
+      refreshChain: Promise.resolve(),
     };
     states.set(instance.provider, state);
 
     let outcome: RefreshOutcome;
     try {
-      outcome = await performRefresh(state, undefined, false);
+      outcome = await serializedRefresh(state, undefined, false);
     } catch (error) {
       const message = `Initial discovery failed: ${errorMessage(error)}`;
       state.lastError = message;
@@ -276,10 +311,6 @@ export async function registerProviders(
     } catch (error) {
       state.lastError = `Registration failed: ${errorMessage(error)}`;
     }
-    state.lastNotificationKey = state.lastError
-      ? `error:${state.lastError}:0`
-      : `ok:${state.lastModelCount}`;
-    state.lastNotificationAt = 0;
   }
 
   return {
@@ -298,17 +329,17 @@ export async function registerProviders(
           registered: false,
         };
       }
-      return performRefresh(state, signal, true);
+      return serializedRefresh(state, signal, true);
     },
     refreshAll: async (signal) => {
       const outcomes: RefreshOutcome[] = [];
       for (const state of states.values()) {
         try {
-          outcomes.push(await performRefresh(state, signal, true));
+          outcomes.push(await serializedRefresh(state, signal, true));
         } catch (error) {
           const message = `Refresh failed: ${errorMessage(error)}`;
           state.lastError = message;
-          state.lastModelCount = 0;
+          // Preserve lastModelCount (last good catalog still served).
           outcomes.push({
             instance: state.instance,
             models: [],

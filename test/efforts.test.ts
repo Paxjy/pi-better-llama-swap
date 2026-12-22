@@ -67,37 +67,29 @@ test("extractEfforts returns null when no effort data is present", () => {
   );
 });
 
-test("extractEfforts reports thinkingDisableable from disabled type", () => {
-  const entry: LlamaSwapModelEntry = {
-    id: "m",
-    reasoning: { supported_efforts: ["low"] },
-    capabilities: { thinking: { supported: true, types: { disabled: { supported: true } } } },
-  };
-  assert.equal(extractEfforts(entry)?.thinkingDisableable, true);
-});
-
 test("buildThinkingLevelMap is identity and nulls unsupported base levels", () => {
-  const map = buildThinkingLevelMap({ supported: ["low", "high"], thinkingDisableable: false });
+  const map = buildThinkingLevelMap({ supported: ["low", "high"] });
   assert.deepEqual(map, { off: null, minimal: null, low: "low", medium: null, high: "high" });
 });
 
 test("buildThinkingLevelMap includes xhigh/max only when reported", () => {
-  const withMax = buildThinkingLevelMap({ supported: ["low", "high", "max"], thinkingDisableable: false });
+  const withMax = buildThinkingLevelMap({ supported: ["low", "high", "max"] });
   assert.equal(withMax?.max, "max");
   assert.ok(!("xhigh" in (withMax ?? {})));
-  const plain = buildThinkingLevelMap({ supported: ["low"], thinkingDisableable: false });
+  const plain = buildThinkingLevelMap({ supported: ["low"] });
   assert.ok(!("xhigh" in (plain ?? {})));
   assert.ok(!("max" in (plain ?? {})));
 });
 
-test("buildThinkingLevelMap keeps off null even when thinking is disableable", () => {
-  // No disabling value has been verified live yet; never guess one.
-  const map = buildThinkingLevelMap({ supported: ["low", "high"], thinkingDisableable: true });
+test("buildThinkingLevelMap keeps off null even when the server reports it", () => {
+  // No disabling value has been verified live yet; never guess one, not
+  // even when "off" is among the reported efforts.
+  const map = buildThinkingLevelMap({ supported: ["off", "low", "high"] });
   assert.equal(map?.off, null);
 });
 
 test("buildThinkingLevelMap returns undefined for unrecognized efforts", () => {
-  assert.equal(buildThinkingLevelMap({ supported: ["turbo"], thinkingDisableable: false }), undefined);
+  assert.equal(buildThinkingLevelMap({ supported: ["turbo"] }), undefined);
 });
 
 test("extractEfforts ignores boolean capabilities.effort entries", () => {

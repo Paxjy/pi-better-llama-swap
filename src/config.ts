@@ -212,9 +212,25 @@ export function loadConfig(options: LoadConfigOptions = {}): ResolvedConfig {
     verbose = typeof settings.verbose === "boolean" ? settings.verbose : false;
     promptLoad = typeof settings.promptLoad === "boolean" ? settings.promptLoad : true;
   } else {
+    // Try URL candidates in precedence order and take the first that
+    // normalizes. An invalid env URL must not shadow a valid settings.url
+    // (or the default) — precedence is for valid values only.
+    let chosenUrl: string | undefined;
+    for (const [source, value] of [
+      ["LLAMA_SWAP_URL", env.LLAMA_SWAP_URL],
+      ["settings.json url", settings.url],
+    ] as const) {
+      if (typeof value !== "string" || value === "") continue;
+      const normalized = normalizeBaseUrl(value);
+      if (normalized) {
+        chosenUrl = normalized;
+        break;
+      }
+      log(`Ignoring an invalid ${source} (${value}); using the next configured value`);
+    }
     const flat = normalizeInstance(
       {
-        url: env.LLAMA_SWAP_URL ?? settings.url ?? DEFAULT_BASE_URL,
+        url: chosenUrl ?? DEFAULT_BASE_URL,
         provider: env.LLAMA_SWAP_PROVIDER ?? settings.provider ?? DEFAULT_PROVIDER,
         apiKey: env.LLAMA_SWAP_API_KEY ?? settings.apiKey ?? DEFAULT_API_KEY,
       },
@@ -285,7 +301,13 @@ export function normalizeInstance(
     log("Ignoring a malformed llama-swap instance");
     return null;
   }
-  const baseUrl = normalizeBaseUrl(raw.url ?? raw.baseUrl ?? DEFAULT_BASE_URL);
+  // `url` is required (docs/configuration.md). A missing URL must not
+  // silently become the localhost default — that hides config mistakes.
+  if (raw.url === undefined && raw.baseUrl === undefined) {
+    log("Ignoring a llama-swap instance with no url");
+    return null;
+  }
+  const baseUrl = normalizeBaseUrl(raw.url ?? raw.baseUrl);
   if (!baseUrl) {
     log("Ignoring a llama-swap instance with an invalid or /v1-suffixed base URL");
     return null;

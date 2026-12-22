@@ -30,20 +30,21 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      # Actions pinned by commit SHA (the @v4 tag shown in the comment).
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: 22
+          node-version: 22.19.0
           cache: npm
       # OIDC trusted publishing needs npm >= 11.5.1; the runner's bundled
-      # npm may be older, so upgrade before publishing. Install from the
-      # lockfile for a reproducible build (devDependency-only repo).
-      - run: npm install -g npm@latest
+      # npm may be older, so upgrade to a pinned version before publishing.
+      # Install from the lockfile for a reproducible build (devDependency-only repo).
+      - run: npm install -g npm@11.6.0
       - run: npm ci
       - run: npm test
       # Typecheck needs the host-provided pi types plus Node typings.
       # --no-save keeps them out of package.json/package-lock.json.
-      - run: npm install --no-save @earendil-works/pi-coding-agent@1.11.0 @earendil-works/pi-ai@1.11.0 @types/node
+      - run: npm install --no-save @earendil-works/pi-coding-agent@1.11.0 @earendil-works/pi-ai@1.11.0 @types/node@26.6.12
       - run: npm run typecheck
       - name: Publish (bumping the patch version if this one is already out)
         id: publish

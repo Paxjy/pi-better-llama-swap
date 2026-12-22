@@ -96,6 +96,30 @@ test("normalizeInstance strips trailing slash and rejects /v1 suffix", () => {
   assert.equal(normalizeInstance(null), null);
 });
 
+test("normalizeInstance rejects a missing url instead of defaulting", () => {
+  assert.equal(normalizeInstance({ provider: "p" }), null);
+  assert.equal(normalizeInstance({}), null);
+});
+
+test("an invalid LLAMA_SWAP_URL falls back to the settings.json url", () => {
+  const warnings: string[] = [];
+  const config = loadConfig({
+    env: { LLAMA_SWAP_URL: "http://env:9000/v1" },
+    agentDir: tempAgentDir({ "llama-swap": { url: "http://file:8080" } }),
+    log: (message) => warnings.push(message),
+  });
+  assert.equal(config.instances[0].baseUrl, "http://file:8080");
+  assert.ok(warnings.some((message) => message.includes("LLAMA_SWAP_URL")));
+});
+
+test("an invalid LLAMA_SWAP_URL and settings url fall back to the default", () => {
+  const config = loadConfig({
+    env: { LLAMA_SWAP_URL: "not a url" },
+    agentDir: tempAgentDir({ "llama-swap": { url: "http://file:8080/v1" } }),
+  });
+  assert.equal(config.instances[0].baseUrl, "http://localhost:8080");
+});
+
 test("loadConfig uses instances from the file and ignores env vars", () => {
   const config = loadConfig({
     env: { LLAMA_SWAP_URL: "http://ignored:1", LLAMA_SWAP_PROVIDER: "ignored" },

@@ -62,7 +62,8 @@ variables do not overlay them.
 `url` must be the root URL **without** `/v1` (the extension appends it)
 and without a trailing slash (trailing slashes are stripped). A URL that
 already ends in `/v1`, is not a valid `http(s)` URL, or is empty is
-rejected and the default is used instead — the extension never guesses.
+rejected and the next configured value is used instead (env, then file,
+then default) — the extension never guesses.
 
 | Setting | File key | Env var (flat config only) | Default |
 |---|---|---|---|

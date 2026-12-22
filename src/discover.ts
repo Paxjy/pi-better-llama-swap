@@ -30,7 +30,8 @@ export interface DiscoveryResult {
   entries: LlamaSwapModelEntry[];
   /** Generic, non-secret error summary, or null on success. */
   error: string | null;
-  /** True when the caller signal or timeout aborted the request. */
+  /** True only when the *caller* signal aborted the request — a timeout is
+   *  a failure (`error` set, `aborted: false`), never an abort. */
   aborted: boolean;
 }
 
@@ -65,13 +66,33 @@ function causeCode(error: unknown): string | undefined {
 
 const MAX_TIMEOUT_MS = 2_147_483_647;
 
-function requestSignal(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
+interface RequestSignals {
+  signal: AbortSignal;
+  /** True once the internal timeout fired (vs. the caller aborting). A
+   *  timeout also surfaces as an AbortError, so this flag — not the error
+   *  name — is what distinguishes the two. */
+  timedOut: () => boolean;
+  effectiveTimeout: number;
+}
+
+function requestSignals(
+  signal: AbortSignal | undefined,
+  timeoutMs: number,
+): RequestSignals {
   const effectiveTimeout =
     Number.isSafeInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= MAX_TIMEOUT_MS
       ? timeoutMs
       : 10_000;
   const timeout = AbortSignal.timeout(effectiveTimeout);
-  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+  let timedOut = false;
+  timeout.addEventListener("abort", () => {
+    timedOut = true;
+  }, { once: true });
+  return {
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    timedOut: () => timedOut,
+    effectiveTimeout,
+  };
 }
 
 function failure(
@@ -97,14 +118,24 @@ export async function discoverModelsDetailed(
 
   const root = options.baseUrl.replace(/\/+$/, "");
   const url = `${root}/v1/models`;
-  const signal = requestSignal(options.signal, options.timeoutMs ?? 10_000);
+  const signals = requestSignals(options.signal, options.timeoutMs ?? 10_000);
 
   let response: Response;
   try {
-    response = await fetchImpl(url, { method: "GET", signal });
+    response = await fetchImpl(url, { method: "GET", signal: signals.signal });
   } catch (error) {
-    const aborted = options.signal?.aborted === true || isAbortError(error);
-    if (aborted) return failure(options, "Discovery aborted", true);
+    // Timeout first: it surfaces as an AbortError too, but it is a failure,
+    // not a caller abort — callers treat `aborted` as "stay quiet".
+    if (signals.timedOut()) {
+      return failure(
+        options,
+        `Discovery failed: timed out after ${signals.effectiveTimeout}ms`,
+        false,
+      );
+    }
+    if (options.signal?.aborted === true || isAbortError(error)) {
+      return failure(options, "Discovery aborted", true);
+    }
     const cause = causeCode(error);
     return failure(
       options,
