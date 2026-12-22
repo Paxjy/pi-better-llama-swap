@@ -354,7 +354,9 @@ here and in `docs/` in the same commit.
   with `allowNetwork: false` first (restore cached state) and publishes whatever is returned —
   so return the last successful discovery (`state.models`) in that phase, never `[]`, or the
   factory's initial static models get wiped. The following `allowNetwork: true` phase does live
-  discovery. Never call `context.publish` (no persistence). `force`/`stored`/`credential` are
+  discovery — but on failure it serves `state.models` too, so a transient outage doesn't
+  empty `/model` (the error is still recorded for the warning). Never call
+  `context.publish` (no persistence). `force`/`stored`/`credential` are
   irrelevant for a live catalog.
 - **Config file schema** (`"llama-swap"` key in `settings.json`): flat legacy fields
   `url`, `provider`, `apiKey`, `contextWindow`, `maxTokens`, `exclude`, plus optional

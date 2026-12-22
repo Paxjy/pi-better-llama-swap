@@ -129,6 +129,7 @@ a row is covered on inference.
 |---|---|---|---|---|---|
 | F1 | Initial discovery registers with `/v1` baseUrl | Unit | 5 fixture models, `openai-completions`, `authHeader` | ✅ | `test/register.test.ts` |
 | F2 | Offline phase (`allowNetwork: false`) | Unit | Serves last good catalog, never `[]` | ✅ | `test/register.test.ts` |
+| F2b | Network phase fails after a success | Unit | Serves last good catalog (does not wipe `/model`), records `lastError`; command path still reports the error | ✅ | `test/register.test.ts` |
 | F3 | New IDs detected | Unit | `pendingNewIds` recorded after baseline | ✅ | `test/register.test.ts`; isolated: `/__add-bare` then refresh discovers the new model |
 | F4 | Effort/context signature change | Unit | `pendingChanges` with old → new | ✅ | `test/register.test.ts` |
 | F5 | Discovery failure | Unit | `[]` returned, `lastError` recorded | ✅ | `test/register.test.ts` |

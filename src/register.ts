@@ -122,7 +122,10 @@ export async function registerProviders(
       // true) refreshes live afterwards.
       if (!context.allowNetwork) return state.models;
       const outcome = await performRefresh(state, context.signal, false);
-      return outcome.models;
+      // On failure (including aborts), keep /model populated with the last
+      // successful discovery instead of wiping it; lastError is still
+      // recorded for the throttled warning.
+      return outcome.error !== null ? state.models : outcome.models;
     };
   }
 

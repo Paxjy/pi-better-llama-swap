@@ -7,7 +7,8 @@
  *  - refreshModels with allowNetwork: false serves the last good catalog
  *    (pi-ai runs this phase first and publishes whatever is returned)
  *  - live refresh detects new model IDs and effort/context changes
- *  - discovery failure returns [] from refreshModels and records lastError
+ *  - discovery failure returns the last good catalog from refreshModels
+ *    (or [] when no discovery has succeeded yet) and records lastError
  */
 
 import { test } from "node:test";
@@ -155,6 +156,35 @@ test("refreshInstance detects effort changes for a known model", async () => {
     assert.deepEqual(outcome.changes[0].oldEfforts, ["high", "low", "max"]);
     assert.deepEqual(outcome.changes[0].newEfforts, ["high", "low"]);
     assert.equal(handle.getState("llama-swap")?.pendingChanges.length, 1);
+  } finally {
+    restore();
+  }
+});
+
+test("refreshModels serves the last good catalog when a later discovery fails", async () => {
+  let failing = false;
+  const restore = stubFetch(() => {
+    if (failing) throw new Error("connection refused");
+    return jsonResponse(FIXTURE);
+  });
+  try {
+    const { pi, registrations } = fakePi();
+    const handle = await registerProviders(pi, CONFIG);
+    assert.equal(registrations[0].config.models?.length, 5);
+    const refresh = registrations[0].config.refreshModels;
+    assert.ok(refresh);
+    failing = true;
+    const models = await refresh(refreshContext(true));
+    assert.equal(models.length, 5);
+    assert.deepEqual(
+      models.map((model) => model.id).sort(),
+      ["Muse-Glimmer-1.5-30B", "NemoChonk-Nano-95B", "NemoChonk-Nano-95B-test", "Qwen3.8-Flash-Next", "Qwen4-35b-3a"],
+    );
+    assert.notEqual(handle.getState("llama-swap")?.lastError, null);
+    // The command path still reports the failure (and does not re-register).
+    const outcome = await handle.refreshInstance(CONFIG.instances[0]);
+    assert.notEqual(outcome.error, null);
+    assert.equal(outcome.registered, false);
   } finally {
     restore();
   }

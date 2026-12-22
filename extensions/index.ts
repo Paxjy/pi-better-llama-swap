@@ -100,10 +100,22 @@ export default async function (pi: ExtensionAPI): Promise<void> {
   }
 
   function notifyOutcome(ctx: ExtensionContext, state: InstanceState): void {
+    const { provider, baseUrl } = state.instance;
     if (state.lastError) {
-      notifyWithThrottle(ctx, state, `${state.instance.provider}: ${state.lastError}`, "warning");
+      // First failure ever (no successful refresh yet) is most often a
+      // wrong/unreachable host — point at the config instead of the raw
+      // fetch error. Later failures keep the detailed error.
+      const message = state.hasBaseline
+        ? `${provider}: ${state.lastError}`
+        : `${provider}: could not reach ${baseUrl} on first load — check the llama-swap URL (LLAMA_SWAP_URL or settings.json) and that llama-swap is running.`;
+      notifyWithThrottle(ctx, state, message, "warning");
     } else if (state.lastModelCount === 0) {
-      notifyWithThrottle(ctx, state, `${state.instance.provider}: no models discovered`, "warning");
+      notifyWithThrottle(
+        ctx,
+        state,
+        `${provider}: no models discovered at ${baseUrl} — check llama-swap has models configured.`,
+        "warning",
+      );
     }
   }
 

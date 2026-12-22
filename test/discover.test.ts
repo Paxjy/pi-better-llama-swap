@@ -63,6 +63,41 @@ test("discoverModels returns [] on HTTP error and network failure", async () => 
   assert.equal(networkFailure.aborted, false);
 });
 
+test("discoverModels names the unreachable host and cause code", async () => {
+  const refused = new Error("fetch failed") as Error & { cause?: unknown };
+  refused.cause = { code: "ECONNREFUSED" };
+  const withCause = await discoverModelsDetailed({
+    baseUrl: "http://192.168.1.27:8080",
+    fetchImpl: async () => {
+      throw refused;
+    },
+  });
+  assert.equal(
+    withCause.error,
+    "Discovery failed: could not reach http://192.168.1.27:8080 (ECONNREFUSED)",
+  );
+
+  const withoutCause = await discoverModelsDetailed({
+    baseUrl: "http://100.113.199.63:8080/",
+    fetchImpl: async () => {
+      throw new Error("fetch failed");
+    },
+  });
+  assert.equal(
+    withoutCause.error,
+    "Discovery failed: could not reach http://100.113.199.63:8080",
+  );
+});
+
+test("discoverModels reports a non-JSON body as malformed, not a fetch failure", async () => {
+  const result = await discoverModelsDetailed({
+    baseUrl: "http://localhost:8080",
+    fetchImpl: async () => new Response("this is not json", { status: 200 }),
+  });
+  assert.deepEqual(result.entries, []);
+  assert.equal(result.error, "Discovery failed: malformed /v1/models response");
+});
+
 test("discoverModels returns [] on a malformed envelope", async () => {
   const result = await discoverModelsDetailed({
     baseUrl: "http://localhost:8080",

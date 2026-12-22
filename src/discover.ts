@@ -51,6 +51,18 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : "unknown error";
 }
 
+/** Node's fetch puts the real reason (ECONNREFUSED, ENOTFOUND, …) on `cause`. */
+function causeCode(error: unknown): string | undefined {
+  if (typeof error === "object" && error !== null && "cause" in error) {
+    const cause = (error as { cause?: unknown }).cause;
+    if (typeof cause === "object" && cause !== null && "code" in cause) {
+      const code = (cause as { code?: unknown }).code;
+      if (typeof code === "string" && code.length > 0) return code;
+    }
+  }
+  return undefined;
+}
+
 const MAX_TIMEOUT_MS = 2_147_483_647;
 
 function requestSignal(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
@@ -87,27 +99,35 @@ export async function discoverModelsDetailed(
   const url = `${root}/v1/models`;
   const signal = requestSignal(options.signal, options.timeoutMs ?? 10_000);
 
+  let response: Response;
   try {
-    const response = await fetchImpl(url, { method: "GET", signal });
-    if (!response.ok) {
-      return failure(options, `Discovery failed: HTTP ${response.status}`, false);
-    }
-    const payload: unknown = await response.json();
-    if (!isRecord(payload) || !Array.isArray(payload.data)) {
-      return failure(options, "Discovery failed: malformed /v1/models envelope", false);
-    }
-    const entries = payload.data
-      .map((raw) => parseModelEntry(raw))
-      .filter((entry): entry is LlamaSwapModelEntry => entry !== null);
-    return { entries, error: null, aborted: false };
+    response = await fetchImpl(url, { method: "GET", signal });
   } catch (error) {
     const aborted = options.signal?.aborted === true || isAbortError(error);
+    if (aborted) return failure(options, "Discovery aborted", true);
+    const cause = causeCode(error);
     return failure(
       options,
-      aborted ? "Discovery aborted" : `Discovery failed: ${errorMessage(error)}`,
-      aborted,
+      `Discovery failed: could not reach ${root}${cause ? ` (${cause})` : ""}`,
+      false,
     );
   }
+  if (!response.ok) {
+    return failure(options, `Discovery failed: HTTP ${response.status}`, false);
+  }
+  let payload: unknown;
+  try {
+    payload = await response.json();
+  } catch {
+    return failure(options, "Discovery failed: malformed /v1/models response", false);
+  }
+  if (!isRecord(payload) || !Array.isArray(payload.data)) {
+    return failure(options, "Discovery failed: malformed /v1/models envelope", false);
+  }
+  const entries = payload.data
+    .map((raw) => parseModelEntry(raw))
+    .filter((entry): entry is LlamaSwapModelEntry => entry !== null);
+  return { entries, error: null, aborted: false };
 }
 
 /**
