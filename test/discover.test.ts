@@ -134,11 +134,21 @@ test("discoverModels enforces the timeout as a failure, not a caller abort", asy
   const result = await discoverModelsDetailed({
     baseUrl: "http://localhost:8080",
     timeoutMs: 10,
+    // The ref'd watchdog keeps the event loop alive on Node 22.19, where
+    // AbortSignal.timeout's timer is unref'd and the test runner would
+    // otherwise cancel the pending promise before the timeout fires.
     fetchImpl: (_url, init) =>
       new Promise<Response>((_resolve, reject) => {
+        const watchdog = setTimeout(
+          () => reject(new Error("test watchdog: timeout did not fire")),
+          200,
+        );
         init?.signal?.addEventListener(
           "abort",
-          () => reject(new DOMException("The operation was aborted.", "AbortError")),
+          () => {
+            clearTimeout(watchdog);
+            reject(new DOMException("The operation was aborted.", "AbortError"));
+          },
           { once: true },
         );
       }),

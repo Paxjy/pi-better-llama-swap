@@ -110,11 +110,21 @@ test("loadModel enforces the timeout and reports it distinctly", async () => {
     apiKey: "k",
     modelId: "m",
     timeoutMs: 10,
+    // Ref'd watchdog: on Node 22.19 AbortSignal.timeout's timer is
+    // unref'd and the test runner would cancel the pending promise
+    // before the timeout fires.
     fetchImpl: (_url, init) =>
       new Promise<Response>((_resolve, reject) => {
+        const watchdog = setTimeout(
+          () => reject(new Error("test watchdog: timeout did not fire")),
+          200,
+        );
         init?.signal?.addEventListener(
           "abort",
-          () => reject(new DOMException("The operation was aborted.", "AbortError")),
+          () => {
+            clearTimeout(watchdog);
+            reject(new DOMException("The operation was aborted.", "AbortError"));
+          },
           { once: true },
         );
       }),
@@ -139,11 +149,21 @@ test("unloadModel enforces the timeout and reports it distinctly", async () => {
     apiKey: "k",
     modelId: "m",
     timeoutMs: 10,
+    // Ref'd watchdog: on Node 22.19 AbortSignal.timeout's timer is
+    // unref'd and the test runner would cancel the pending promise
+    // before the timeout fires.
     fetchImpl: (_url, init) =>
       new Promise<Response>((_resolve, reject) => {
+        const watchdog = setTimeout(
+          () => reject(new Error("test watchdog: timeout did not fire")),
+          200,
+        );
         init?.signal?.addEventListener(
           "abort",
-          () => reject(new DOMException("The operation was aborted.", "AbortError")),
+          () => {
+            clearTimeout(watchdog);
+            reject(new DOMException("The operation was aborted.", "AbortError"));
+          },
           { once: true },
         );
       }),
