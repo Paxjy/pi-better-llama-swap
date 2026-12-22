@@ -118,11 +118,25 @@ inference. Status as of the 0.1.0 verification (2026-12-21, pi 1.10.0):
 
 ## Publishing
 
+Automated via [`.github/workflows/publish.yml`](../.github/workflows/publish.yml)
+using npm OIDC trusted publishing (no token secret). Develop on `dev`
+(no versions, tags, or publishes needed — clone the repo to develop);
+when something is stable, merge `dev` → `main`. The workflow then runs
+the tests and typecheck, publishes the `package.json` version (bumping
+the patch version first if that one is already on npm), tags it
+(`vX.Y.Z`), and commits any bump back to `main`. Docs-only pushes to
+`main` are ignored. One-time setup: register the workflow as a trusted
+publisher on the package's npmjs.com settings page (Repository:
+`Paxjy/pi-better-llama-swap`, Workflow file: `publish.yml`) with
+"allow npm publish" checked. `CHANGELOG.md` entries remain manual.
+
 - Bump `version` in `package.json` and add a `CHANGELOG.md` entry.
 - `npm pack --dry-run` should list only `extensions/`, `src/`,
   `README.md`, `CHANGELOG.md`, `docs/`, and `LICENSE`.
 - The package has no runtime dependencies and no build step; pi loads
   the TypeScript via jiti.
+- Release: `git tag vX.Y.Z && git push --tags`, then watch the workflow.
+  Manual fallback: `npm publish` locally (requires 2FA/OTP).
 - Commit incrementally (config → discovery → efforts → registration →
   tests → docs), with messages that say *why*. Never commit, push, open
   a PR, or open an issue unless explicitly asked.
