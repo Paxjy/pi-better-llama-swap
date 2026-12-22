@@ -5,6 +5,13 @@
   "keywords": ["pi", "llama-swap", "llama.cpp", "openai", "models", "reasoning", "thinking-levels"],
   "type": "module",
   "license": "MIT",
+  "author": "Paxjy",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Paxjy/pi-better-llama-swap.git"
+  },
+  "homepage": "https://github.com/Paxjy/pi-better-llama-swap#readme",
+  "bugs": "https://github.com/Paxjy/pi-better-llama-swap/issues",
   "engines": {
     "node": ">=22.19"
   },

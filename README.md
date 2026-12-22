@@ -9,6 +9,12 @@ sets it in pi automatically.
 ## Install
 
 ```bash
+pi install npm:pi-better-llama-swap
+```
+
+From a local clone (development):
+
+```bash
 pi install /path/to/pi-better-llama-swap
 ```
 
