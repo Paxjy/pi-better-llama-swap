@@ -18,6 +18,7 @@ import { discoverModelsDetailed } from "../src/discover.ts";
 import { enrichBatch, enrichModel, reprobeModel, type EnrichDeps } from "../src/enrich.ts";
 import { loadModel, unloadModel, type LoadFailureReason } from "../src/load.ts";
 import { isEnrichedEntry } from "../src/models.ts";
+import { outcomeNotice } from "../src/notify.ts";
 import { registerProviders, type EffortChange, type InstanceState, type ProvidersHandle } from "../src/register.ts";
 import type { ResolvedConfig } from "../src/types.ts";
 
@@ -99,24 +100,16 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     }
   }
 
+  // Wording lives in the pure src/notify.ts; this only applies the throttle.
   function notifyOutcome(ctx: ExtensionContext, state: InstanceState): void {
-    const { provider, baseUrl } = state.instance;
-    if (state.lastError) {
-      // First failure ever (no successful refresh yet) is most often a
-      // wrong/unreachable host — point at the config instead of the raw
-      // fetch error. Later failures keep the detailed error.
-      const message = state.hasBaseline
-        ? `${provider}: ${state.lastError}`
-        : `${provider}: could not reach ${baseUrl} on first load — check the llama-swap URL (LLAMA_SWAP_URL or settings.json) and that llama-swap is running.`;
-      notifyWithThrottle(ctx, state, message, "warning");
-    } else if (state.lastModelCount === 0) {
-      notifyWithThrottle(
-        ctx,
-        state,
-        `${provider}: no models discovered at ${baseUrl} — check llama-swap has models configured.`,
-        "warning",
-      );
-    }
+    const notice = outcomeNotice({
+      provider: state.instance.provider,
+      baseUrl: state.instance.baseUrl,
+      lastError: state.lastError,
+      lastModelCount: state.lastModelCount,
+      hasBaseline: state.hasBaseline,
+    });
+    if (notice) notifyWithThrottle(ctx, state, notice.message, notice.type);
   }
 
   /**

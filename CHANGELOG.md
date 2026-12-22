@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.1.2] - 2026-12-22
+
+- Internal: notification wording extracted into a pure, unit-tested module
+  (`src/notify.ts`); first-load aborts now report "Discovery aborted"
+  instead of the config hint. Committed a lockfile and switched CI to
+  `npm ci` for reproducible installs.
+
 ## [0.1.1] - 2026-12-22
 
 - Revert the entry rename in 0.1.0 (`extensions/pi-better-llama-swap.ts` →

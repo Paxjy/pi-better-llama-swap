@@ -120,7 +120,7 @@ a row is covered on inference.
 | E18 | Choose individually / skip all (live UI) | Isolated | Per-model confirms; skip leaves all unloaded | ✅ | Verified: confirm Bare-1B only → only it enriched; Skip all → 0 chat attempts |
 | E19 | Parallel load of 2+ (live UI) | Isolated | Both load concurrently, order preserved | ✅ | Verified: both chat POSTs precede any refresh/unload in stub log |
 | E20 | Dialog dismissed / 120s timeout (live UI) | Isolated | Falls back to skip/default with notice | ⚠️ | Escape dismissal verified (skip + notice); the 120s auto-timeout itself was not waited out |
-| E21 | Pre-check failure during enrichment (live) | Isolated | Probe skipped with warning | ❌ | `isolated-pi.sh ui` + `POST /__set-mode {"mode":"http500"}` then load |
+| E21 | Pre-check failure during enrichment (live) | Isolated | Probe skipped with warning | ✅ | Verified isolated: `http500` → `/llama-swap-load` shows `Error: Discovery failed: HTTP 500` and the stub log has no load/unload POSTs (command-level discovery fails first; the `enrichModel` pre-check itself is unit-covered in `test/enrich.test.ts`) |
 | E22 | Still-bare after load (non-autodetect) | Live | Hint to pin `capabilities` / override | ⚠️ | `isEnrichedEntry` unit-tested; notification path (`extensions/index.ts`) has no unit test; live Strata outage blocked prior attempt |
 
 ## F. Registration / refresh bookkeeping
@@ -173,9 +173,8 @@ a row is covered on inference.
 
 1. Unit gaps — B12, C11, and F12 closed; G10 partially (no-arg usage
    verified isolated; headless path still unexercised).
-2. Isolated gaps — B9–B11, D10, E18, E19, G3, G9 closed. Remaining:
-   E20's 120s auto-timeout (Escape dismissal verified), E21 pre-check
-   failure live.
+2. Isolated gaps — B9–B11, D10, E18, E19, G3, G9, E21 closed. Remaining:
+   E20's 120s auto-timeout (Escape dismissal verified).
 3. Live gaps (A16, A17, H1–H4) — real llama-swap only; back up
    `~/.pi/agent/settings.json` and `models.json` first, and prefer a
    spare port/config over the production server.

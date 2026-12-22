@@ -61,6 +61,7 @@ relying on them.
 │   ├── enrich.ts      # load/unload sequencing (keep-loaded decision; pi-free, injected deps)
 │   ├── efforts.ts     # effort extraction + thinkingLevelMap construction (pure)
 │   ├── models.ts      # llama-swap entry → pi-ai Model mapping (pure)
+│   ├── notify.ts      # outcome-notice wording (first-load hint vs. raw error, pure)
 │   └── register.ts    # pi-facing: ResolvedConfig → pi.registerProvider calls
 ├── scripts/           # disposable isolated pi + stub llama-swap harness (not published)
 │   ├── isolated-pi.sh     # list / ui / cleanup against a throwaway agent dir
@@ -72,13 +73,14 @@ relying on them.
 │   ├── enrich.test.ts
 │   ├── efforts.test.ts
 │   ├── models.test.ts
+│   ├── notify.test.ts
 │   ├── register.test.ts
 │   └── fixtures/      # recorded real /v1/models payloads (see "Testing")
 └── .gitignore
 ```
 
 Keep `src/` pure and pi-free where possible (no `ExtensionAPI` imports in `types.ts`,
-`config.ts`, `discover.ts`, `efforts.ts`, `models.ts`) so the logic is unit-testable without pi.
+`config.ts`, `discover.ts`, `efforts.ts`, `models.ts`, `notify.ts`) so the logic is unit-testable without pi.
 Only `extensions/index.ts` and `src/register.ts` may import pi types.
 
 ### Adding new files

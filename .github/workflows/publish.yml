@@ -34,13 +34,16 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+          cache: npm
       # OIDC trusted publishing needs npm >= 11.5.1; the runner's bundled
-      # npm may be older, so upgrade before publishing.
+      # npm may be older, so upgrade before publishing. Install from the
+      # lockfile for a reproducible build (devDependency-only repo).
       - run: npm install -g npm@latest
-      # No package-lock.json is committed (devDependency-only repo), so
-      # install rather than ci.
-      - run: npm install
+      - run: npm ci
       - run: npm test
+      # Typecheck needs the host-provided pi types plus Node typings.
+      # --no-save keeps them out of package.json/package-lock.json.
+      - run: npm install --no-save @earendil-works/pi-coding-agent@1.11.0 @earendil-works/pi-ai@1.11.0 @types/node
       - run: npm run typecheck
       - name: Publish (bumping the patch version if this one is already out)
         id: publish
@@ -49,6 +52,8 @@ jobs:
           if npm view "pi-better-llama-swap@$PKG_VERSION" version >/dev/null 2>&1; then
             echo "$PKG_VERSION is already published; bumping the patch version."
             npm version patch --no-git-tag-version
+            # npm version updates package.json only; keep the lockfile in sync.
+            npm install --package-lock-only
             PKG_VERSION="$(node -p "require('./package.json').version")"
             echo "bumped=true" >> "$GITHUB_OUTPUT"
           fi
@@ -65,6 +70,6 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add package.json
+          git add package.json package-lock.json
           git commit -m "chore: release v${{ steps.publish.outputs.version }} [skip ci]"
           git push
