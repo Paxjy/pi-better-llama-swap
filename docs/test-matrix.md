@@ -168,13 +168,15 @@ a row is covered on inference.
 | I2 | `persistCache: false` | Unit | No cache file written or read | ✅ | `test/register.test.ts` |
 | I3 | Cache restore when server is down | Unit + Isolated | `/model` served from snapshot; warning names cache age | ✅ | `test/register.test.ts`; isolated: stub killed → `--list-models` showed cached catalog |
 | I4 | Corrupt / wrong-version / malformed cache | Unit | Treated as no cache, no throw | ✅ | `test/cache.test.ts` |
-| I5 | Metadata mismatch hold | Unit + Isolated | Cached metadata served until approval; `forceLive` (`/llama-swap-refresh`, enrichment load) applies live | ✅ | `test/register.test.ts`; isolated: seeded stale cache → confirm → No kept cached, refresh applied live |
-| I6 | Restart detection (all previously-enriched bare, same ID set) | Unit + Isolated | One `pendingRestartNotice`, no load queue (snapshot-enriched IDs never re-queue on later refreshes) | ✅ | `test/register.test.ts`; isolated: `__set-all-bare` + pi restart → restart notice, no prompt |
-| I6b | Bare live entry with a previously enriched cached entry | Unit + Isolated | Cached context/thinking retained for registration and persistence; new bare IDs still use fallbacks; no load POSTs | ✅ | `test/register.test.ts`, `test/cache.test.ts`; isolated: seeded enriched snapshot + `__set-all-bare` + `pi --list-models` |
+| I5 | Metadata mismatch hold | Unit + Isolated | Cached metadata served until approval; `forceLive` (`/llama-swap-refresh`, enrichment load) applies live | ✅ | `test/register.test.ts`; `npm run test:cache-lifecycle` phases D/E cover No, Yes, and force-refresh live precedence |
+| I6 | Restart detection (all previously-enriched bare, same ID set) | Unit + Isolated | One `pendingRestartNotice`, no load queue (snapshot-enriched IDs never re-queue on later refreshes) | ✅ | `test/register.test.ts`; `npm run test:cache-lifecycle` phase B restarts both processes and checks notice/no prompt |
+| I6b | Bare live entry with a previously enriched cached entry | Unit + Isolated | Cached context/thinking retained for registration and persistence; new bare IDs still use fallbacks; no load POSTs | ✅ | `test/register.test.ts`, `test/cache.test.ts`; `npm run test:cache-lifecycle` phases B/C verify real pi registration and cache |
 | I7 | First refresh with snapshot queues only new bare IDs | Unit | Previously-seen bare IDs do not re-prompt | ✅ | `test/register.test.ts` |
 | I8 | Dropped ID pruned | Unit | Removed from cache snapshot and `askedIds` on next success | ✅ | `test/register.test.ts` |
-| I9 | `askedIds` once-ever on skip | Unit + Isolated | Skipped IDs recorded persistently; load failure does not set the flag | ✅ | `test/setup.test.ts`; isolated once-ever flow not yet verified |
+| I9 | `askedIds` once-ever on skip | Unit + Isolated | Skipped IDs recorded persistently; load failure does not set the flag | ✅ | `test/setup.test.ts`; `npm run test:cache-lifecycle` phase C verifies skip persistence and no re-prompt |
 | I10 | Setup state / `writeSettingsUrl` guards | Unit | Malformed `settings.json` refused; only `url` merged; backup + atomic rename; no temp leftovers | ✅ | `test/setup.test.ts` |
+| I11 | Mixed live/cached catalog with a new bare ID | Isolated | Unchanged live metadata wins; bare IDs fill from cache; new bare ID uses fallback and skip is persisted | ✅ | `npm run test:cache-lifecycle` phase C |
+| I12 | Changed live metadata and approval choices | Isolated | No keeps cached values; Yes or `/llama-swap-refresh` applies live context/efforts and updates cache | ✅ | `npm run test:cache-lifecycle` phases D/E |
 
 ## H. Upstream / live-only quirks
 
@@ -198,5 +200,6 @@ a row is covered on inference.
 3. Live gaps (A16, A17, H1–H4) — real llama-swap only; back up
    `~/.pi/agent/settings.json` and `models.json` first, and prefer a
    spare port/config over the production server.
-4. Cache/setup isolated gaps — I6 restart notice, I9 once-ever flow,
-   and I3/I5 live re-verification on the real host (acceptance #15–#20).
+4. Cache/setup isolated gaps — the automated lifecycle now covers I6,
+   I6b, I9, I11, and I12. I3/I5 still need live re-verification on the
+   real host (acceptance #15–#20).

@@ -43,6 +43,21 @@ bash scripts/isolated-pi.sh ui       # interactive pi in tmux; prints attach/cle
 bash scripts/isolated-pi.sh cleanup <dir>  # tear down a `ui` environment
 ```
 
+For the complete cache lifecycle, run the automated real-pi/tmux scenario:
+
+```bash
+npm run test:cache-lifecycle
+# equivalent: node scripts/cache-lifecycle-test.mjs
+```
+
+It starts with an all-bare catalog, accepts the load-all/sequential prompts,
+and verifies the enriched cache. It then restarts both processes and checks
+the restart notice, cached context/thinking values, cache preservation, and
+zero discovery load POSTs. Further phases cover mixed live/cached catalogs,
+new bare IDs and persistent skips, changed live metadata with both mismatch
+approval choices, and `/llama-swap-refresh` live precedence. Everything is
+confined to a temporary agent directory and stub; cleanup is automatic.
+
 Pass `--url <url>` to test against a real llama-swap server instead of
 the stub. The server must already be running and reachable at that URL.
 
@@ -58,7 +73,8 @@ metadata retained). Control endpoints on the stub port: `GET /__state`,
 `GET /__log` (recorded requests), `POST /__reset`, `POST /__add-bare
 { "id": "..." }` (simulate a newly appearing model), `POST
 /__set-all-bare` (simulate a llama-swap restart: every model loses its
-enrichment metadata), and `POST /__set-mode { "mode": "ok" |
+enrichment metadata), `POST /__set-models { "models": [...] }` (replace the
+catalog for a scenario), and `POST /__set-mode { "mode": "ok" |
 "http500" | "malformed" | "slow" | "slow-load" }` (failure injection).
 Use `ui` to exercise the `session_start` prompt, `/llama-swap-load`,
 `/llama-swap-context`, and dialog dismissal against a known-good
@@ -140,11 +156,14 @@ inference. Status as of the 0.1.0 verification (2026-12-21, pi 1.10.0):
     approves the switch (confirm yes applies live; no keeps cached
     metadata); `/llama-swap-refresh` and enrichment loads count as
     approval. ✅ Verified isolated (hand-seeded stale cache → confirm →
-    No kept cached, `/llama-swap-refresh` applied live).
+    No kept cached, `/llama-swap-refresh` applied live); the automated
+    lifecycle also verifies affirmative approval and live cache updates.
 17. Llama-swap restart case: same ID set, every previously-enriched
     model bare → one restart notice, no load prompt, and cached context/
     thinking retained. ✅ Verified isolated (`__set-all-bare` + pi restart
     against a cached enriched snapshot) for the notice/no-prompt behavior;
+    `npm run test:cache-lifecycle` also restarts both processes and checks
+    the cached catalog and zero discovery load POSTs;
     ✅ additional isolated regression with a seeded enriched snapshot and
     all-bare live response showed cached contexts/thinking in
     `pi --list-models`, preserved them in the cache, and made no chat
@@ -152,8 +171,8 @@ inference. Status as of the 0.1.0 verification (2026-12-21, pi 1.10.0):
     restart not yet verified.
 18. New bare ID after a cached start prompts once ever: skipping
     records a persistent `askedIds` flag and later starts do not
-    re-prompt; load failure does not set the flag. ✅ Unit-tested;
-    ⚠️ isolated once-ever flow not yet verified.
+    re-prompt; load failure does not set the flag. ✅ Unit-tested and
+    verified by `npm run test:cache-lifecycle` (skip, restart, no re-prompt).
 19. Dropped IDs are pruned from the cache and from `/model` on the
     next successful refresh. ✅ Unit-tested; ⚠️ isolated/live not yet
     verified.

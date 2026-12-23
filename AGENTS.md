@@ -67,7 +67,9 @@ relying on them.
 │   └── register.ts    # pi-facing: ResolvedConfig → pi.registerProvider calls
 ├── scripts/           # disposable isolated pi + stub llama-swap harness (not published)
 │   ├── isolated-pi.sh     # list / ui / cleanup against a throwaway agent dir
-│   └── stub-llama-swap.mjs # fake /v1/models + load/unload with bare→enriched transitions
+│   ├── stub-llama-swap.mjs # fake /v1/models + load/unload with bare→enriched transitions
+│   ├── cache-lifecycle-test.mjs # automated cache/restart/live-priority scenario
+│   └── cache-lifecycle-harness.mjs # pi/tmux process helpers for that scenario
 ├── test/
 │   ├── config.test.ts
 │   ├── discover.test.ts

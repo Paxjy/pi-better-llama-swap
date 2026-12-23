@@ -38,6 +38,7 @@
   ],
   "scripts": {
     "test": "node --experimental-strip-types --test test/*.test.ts",
+    "test:cache-lifecycle": "node scripts/cache-lifecycle-test.mjs",
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {
