@@ -87,6 +87,11 @@ export interface InstanceState extends RefreshState {
   cacheLoaded: boolean;
   /** The persisted snapshot this process seeded from, if any. */
   persistedSnapshot: CacheSnapshot | null;
+  /** IDs enriched in the persisted snapshot. Never re-queued for a load
+   *  offer: their bare-ness now is the restart/unknown case (notify-only),
+   *  and later in-process refreshes must not resurrect the prompt the
+   *  first refresh correctly suppressed. */
+  snapshotEnrichedIds: Set<string>;
   /** True while live metadata is held back pending approval (case 1). */
   holdLive: boolean;
   /** The diff awaiting approval, shown by the session_start confirm. */
@@ -120,6 +125,33 @@ export interface ProvidersHandle {
   ): Promise<RefreshOutcome>;
   refreshAll(signal?: AbortSignal, options?: RefreshOptions): Promise<RefreshOutcome[]>;
   getState(provider: string): InstanceState | undefined;
+}
+
+/** First occurrence per ID — `toPiModels` keeps the first, so every
+ *  enrichment derivation must agree with it. */
+function firstEntriesById(entries: readonly LlamaSwapModelEntry[]): LlamaSwapModelEntry[] {
+  const seen = new Set<string>();
+  const first: LlamaSwapModelEntry[] = [];
+  for (const entry of entries) {
+    if (seen.has(entry.id)) continue;
+    seen.add(entry.id);
+    first.push(entry);
+  }
+  return first;
+}
+
+/** IDs that are enriched in `entries` and survive the `exclude` filter
+ *  (i.e. are present in `visibleIds`). Restart detection and the
+ *  enriched-in-both rule are about models the user can see. */
+function enrichedVisibleIds(
+  entries: readonly LlamaSwapModelEntry[],
+  visibleIds: ReadonlySet<string>,
+): Set<string> {
+  return new Set(
+    firstEntriesById(entries)
+      .filter((entry) => visibleIds.has(entry.id) && isEnrichedEntry(entry))
+      .map((entry) => entry.id),
+  );
 }
 
 function effortWords(model: PiModelConfig): string[] {
@@ -175,11 +207,11 @@ export async function registerProviders(
   /** Seed the diffing baseline from a persisted snapshot. */
   function seedFromSnapshot(state: InstanceState, snapshot: CacheSnapshot): void {
     const snapshotModels = toPiModelsFor(snapshot.entries);
-    state.previousIds = new Set(snapshotModels.map((model) => model.id));
+    const snapshotIds = new Set(snapshotModels.map((model) => model.id));
+    state.previousIds = snapshotIds;
     state.previousSignatures = new Map(snapshotModels.map((model) => [model.id, signature(model)]));
-    state.previousEnrichedIds = new Set(
-      snapshot.entries.filter(isEnrichedEntry).map((entry) => entry.id),
-    );
+    state.previousEnrichedIds = enrichedVisibleIds(snapshot.entries, snapshotIds);
+    state.snapshotEnrichedIds = new Set(state.previousEnrichedIds);
     state.models = snapshotModels;
     state.lastModelCount = snapshotModels.length;
     state.persistedSnapshot = snapshot;
@@ -303,7 +335,9 @@ export async function registerProviders(
     const models = toPiModelsFor(result.entries);
     const currentIds = new Set(models.map((model) => model.id));
     const bareNow = new Set(
-      result.entries.filter((entry) => !isEnrichedEntry(entry)).map((entry) => entry.id),
+      firstEntriesById(result.entries)
+        .filter((entry) => currentIds.has(entry.id) && !isEnrichedEntry(entry))
+        .map((entry) => entry.id),
     );
 
     // First successful refresh: seed the diffing baseline from the
@@ -387,13 +421,12 @@ export async function registerProviders(
     for (const entry of result.entries) {
       if (!currentIds.has(entry.id) || isEnrichedEntry(entry)) continue;
       if (firstWithSnapshot && !newIds.includes(entry.id)) continue;
+      if (state.snapshotEnrichedIds.has(entry.id)) continue;
       state.pendingOfferIds.add(entry.id);
     }
     state.previousIds = currentIds;
     state.previousSignatures = new Map(models.map((model) => [model.id, signature(model)]));
-    state.previousEnrichedIds = new Set(
-      result.entries.filter(isEnrichedEntry).map((entry) => entry.id),
-    );
+    state.previousEnrichedIds = enrichedVisibleIds(result.entries, currentIds);
     state.hasBaseline = true;
     state.models = models;
     state.lastError = null;
@@ -459,6 +492,7 @@ export async function registerProviders(
       seededFromCache: false,
       cacheLoaded: false,
       persistedSnapshot: null,
+      snapshotEnrichedIds: new Set(),
       holdLive: false,
       pendingMismatch: [],
       servedFromCache: false,

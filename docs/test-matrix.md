@@ -169,7 +169,7 @@ a row is covered on inference.
 | I3 | Cache restore when server is down | Unit + Isolated | `/model` served from snapshot; warning names cache age | ✅ | `test/register.test.ts`; isolated: stub killed → `--list-models` showed cached catalog |
 | I4 | Corrupt / wrong-version / malformed cache | Unit | Treated as no cache, no throw | ✅ | `test/cache.test.ts` |
 | I5 | Metadata mismatch hold | Unit + Isolated | Cached metadata served until approval; `forceLive` (`/llama-swap-refresh`, enrichment load) applies live | ✅ | `test/register.test.ts`; isolated: seeded stale cache → confirm → No kept cached, refresh applied live |
-| I6 | Restart detection (all previously-enriched bare, same ID set) | Unit | One `pendingRestartNotice`, no load queue | ✅ | `test/register.test.ts`; isolated notice not yet verified |
+| I6 | Restart detection (all previously-enriched bare, same ID set) | Unit + Isolated | One `pendingRestartNotice`, no load queue (snapshot-enriched IDs never re-queue on later refreshes) | ✅ | `test/register.test.ts`; isolated: `__set-all-bare` + pi restart → restart notice, no prompt |
 | I7 | First refresh with snapshot queues only new bare IDs | Unit | Previously-seen bare IDs do not re-prompt | ✅ | `test/register.test.ts` |
 | I8 | Dropped ID pruned | Unit | Removed from cache snapshot and `askedIds` on next success | ✅ | `test/register.test.ts` |
 | I9 | `askedIds` once-ever on skip | Unit + Isolated | Skipped IDs recorded persistently; load failure does not set the flag | ✅ | `test/setup.test.ts`; isolated once-ever flow not yet verified |

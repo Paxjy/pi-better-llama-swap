@@ -547,3 +547,193 @@ test("successful refresh prunes dropped models from the cache", async () => {
     restore();
   }
 });
+
+test("restart notice does not fire when only some previously-enriched models go bare", async () => {
+  const config = configWithCache();
+  saveCacheSnapshot(
+    config.cacheFile,
+    "http://localhost:8080",
+    [enriched("M1", 65536, ["low"]), enriched("M2", 65536, ["low"])],
+    Date.now(),
+  );
+  const restore = stubFetch(() =>
+    jsonResponse(payload([bare("M1"), enriched("M2", 65536, ["low"])])),
+  );
+  try {
+    const { pi } = fakePi();
+    const handle = await registerProviders(pi, config);
+    const state = handle.getState("llama-swap");
+    assert.equal(state?.pendingRestartNotice, false);
+    // M1 was already known; first refresh with a snapshot queues only new bare IDs.
+    assert.deepEqual([...(state?.pendingOfferIds ?? [])], []);
+  } finally {
+    restore();
+  }
+});
+
+test("restart notice does not fire when the ID set changed", async () => {
+  const config = configWithCache();
+  saveCacheSnapshot(config.cacheFile, "http://localhost:8080", [enriched("M1", 65536, ["low"])], Date.now());
+  const restore = stubFetch(() => jsonResponse(payload([bare("M1"), bare("M2")])));
+  try {
+    const { pi } = fakePi();
+    const handle = await registerProviders(pi, config);
+    const state = handle.getState("llama-swap");
+    assert.equal(state?.pendingRestartNotice, false);
+    assert.deepEqual([...(state?.pendingOfferIds ?? [])], ["M2"]);
+  } finally {
+    restore();
+  }
+});
+
+test("a model that went bare produces no signature change; a changed enriched one still holds", async () => {
+  const config = configWithCache();
+  saveCacheSnapshot(
+    config.cacheFile,
+    "http://localhost:8080",
+    [enriched("M1", 65536, ["low"]), enriched("M2", 65536, ["low"])],
+    Date.now(),
+  );
+  const restore = stubFetch(() =>
+    jsonResponse(payload([bare("M1"), enriched("M2", 32768, ["low", "high"])])),
+  );
+  try {
+    const { pi } = fakePi();
+    const handle = await registerProviders(pi, config);
+    const state = handle.getState("llama-swap");
+    assert.equal(state?.holdLive, true);
+    assert.deepEqual(state?.pendingMismatch.map((change) => change.id), ["M2"]);
+    // Cached catalog still served, including M1's enriched values.
+    assert.equal(state?.models.find((model) => model.id === "M1")?.contextWindow, 65536);
+  } finally {
+    restore();
+  }
+});
+
+test("held live discovery does not re-fetch on plain refreshes", async () => {
+  const config = configWithCache();
+  saveCacheSnapshot(config.cacheFile, "http://localhost:8080", [enriched("M1", 65536, ["low"])], Date.now());
+  let fetches = 0;
+  const restore = stubFetch(() => {
+    fetches += 1;
+    return jsonResponse(payload([enriched("M1", 32768, ["low", "high"])]));
+  });
+  try {
+    const { pi } = fakePi();
+    const handle = await registerProviders(pi, config);
+    assert.equal(fetches, 1);
+    const held = await handle.refreshInstance(config.instances[0]);
+    assert.equal(held.held, true);
+    assert.equal(fetches, 1);
+    await handle.refreshInstance(config.instances[0], undefined, { forceLive: true });
+    assert.equal(fetches, 2);
+  } finally {
+    restore();
+  }
+});
+
+test("failed initial discovery seeds from cache; a later live refresh diffs and holds", async () => {
+  const config = configWithCache();
+  saveCacheSnapshot(config.cacheFile, "http://localhost:8080", [enriched("M1", 65536, ["low"])], Date.now());
+  let calls = 0;
+  const restore = stubFetch(() => {
+    calls += 1;
+    return calls === 1
+      ? new Response("down", { status: 503 })
+      : jsonResponse(payload([enriched("M1", 32768, ["low", "high"])]));
+  });
+  try {
+    const { pi } = fakePi();
+    const handle = await registerProviders(pi, config);
+    const state = handle.getState("llama-swap");
+    assert.equal(state?.servedFromCache, true);
+    assert.equal(state?.holdLive, false);
+    const outcome = await handle.refreshInstance(config.instances[0]);
+    assert.equal(outcome.held, true);
+    assert.equal(state?.holdLive, true);
+    assert.equal(state?.models[0].contextWindow, 65536);
+  } finally {
+    restore();
+  }
+});
+
+test("an empty cache snapshot makes the first live refresh treat every model as new", async () => {
+  const config = configWithCache();
+  saveCacheSnapshot(config.cacheFile, "http://localhost:8080", [], Date.now());
+  const restore = stubFetch(() =>
+    jsonResponse(payload([enriched("M1", 65536, ["low"]), bare("M2")])),
+  );
+  try {
+    const { pi } = fakePi();
+    const handle = await registerProviders(pi, config);
+    const state = handle.getState("llama-swap");
+    assert.equal(state?.hasBaseline, true);
+    assert.deepEqual([...(state?.pendingOfferIds ?? [])], ["M2"]);
+  } finally {
+    restore();
+  }
+});
+
+test("an excluded enriched model does not block restart detection", async () => {
+  const config = configWithCache({ excludePattern: "Excluded-.*" });
+  saveCacheSnapshot(
+    config.cacheFile,
+    "http://localhost:8080",
+    [enriched("M1", 65536, ["low"]), enriched("Excluded-1", 65536, ["low"])],
+    Date.now(),
+  );
+  const restore = stubFetch(() =>
+    jsonResponse(payload([bare("M1"), enriched("Excluded-1", 65536, ["low"])])),
+  );
+  try {
+    const { pi } = fakePi();
+    const handle = await registerProviders(pi, config);
+    assert.equal(handle.getState("llama-swap")?.pendingRestartNotice, true);
+  } finally {
+    restore();
+  }
+});
+
+test("restart case stays prompt-free on later in-process refreshes", async () => {
+  const config = configWithCache();
+  saveCacheSnapshot(
+    config.cacheFile,
+    "http://localhost:8080",
+    [enriched("M1", 65536, ["low"]), bare("M2")],
+    Date.now(),
+  );
+  const restore = stubFetch(() => jsonResponse(payload([bare("M1"), bare("M2")])));
+  try {
+    const { pi } = fakePi();
+    const handle = await registerProviders(pi, config);
+    const state = handle.getState("llama-swap");
+    assert.equal(state?.pendingRestartNotice, true);
+    assert.deepEqual([...(state?.pendingOfferIds ?? [])], []);
+    // The session_start refresh is a later refresh; it must not re-queue
+    // the model that was enriched in the snapshot and went bare. M2 was
+    // bare in the snapshot, so later-refresh queueing may include it —
+    // promptedIds / askedIds gate the actual prompt.
+    await handle.refreshInstance(config.instances[0]);
+    assert.deepEqual([...(state?.pendingOfferIds ?? [])], ["M2"]);
+  } finally {
+    restore();
+  }
+});
+
+test("duplicate IDs use the first occurrence for enrichment decisions", async () => {
+  const config = configWithCache();
+  saveCacheSnapshot(config.cacheFile, "http://localhost:8080", [enriched("M1", 65536, ["low"])], Date.now());
+  // First occurrence is bare (what toPiModels keeps); the duplicate is enriched.
+  const restore = stubFetch(() =>
+    jsonResponse(payload([bare("M1"), enriched("M1", 65536, ["low"])])),
+  );
+  try {
+    const { pi } = fakePi();
+    const handle = await registerProviders(pi, config);
+    const state = handle.getState("llama-swap");
+    assert.equal(state?.pendingRestartNotice, true);
+    assert.equal(state?.models[0].contextWindow, 128_000); // bare first occurrence wins
+  } finally {
+    restore();
+  }
+});

@@ -130,8 +130,9 @@ inference. Status as of the 0.1.0 verification (2026-12-21, pi 1.10.0):
     approval. ✅ Verified isolated (hand-seeded stale cache → confirm →
     No kept cached, `/llama-swap-refresh` applied live).
 17. Llama-swap restart case: same ID set, every previously-enriched
-    model bare → one restart notice, no load prompt. ✅ Unit-tested
-    (`pendingRestartNotice`); ⚠️ isolated/live notice not yet verified.
+    model bare → one restart notice, no load prompt. ✅ Verified
+    isolated (`__set-all-bare` + pi restart against a cached
+    enriched snapshot); ⚠️ live llama-swap restart not yet verified.
 18. New bare ID after a cached start prompts once ever: skipping
     records a persistent `askedIds` flag and later starts do not
     re-prompt; load failure does not set the flag. ✅ Unit-tested;

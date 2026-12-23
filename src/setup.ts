@@ -151,6 +151,7 @@ export function writeSettingsUrl(agentDir: string, url: string): WriteSettingsUr
     return { ok: false, error: 'the "llama-swap" section in settings.json is not an object' };
   }
   parsed["llama-swap"] = { ...(isRecord(section) ? section : {}), url };
+  if (!existsSync(agentDir)) mkdirSync(agentDir, { recursive: true });
   try {
     const tmp = `${path}.tmp-${process.pid}`;
     writeFileSync(tmp, `${JSON.stringify(parsed, null, 2)}\n`, "utf8");

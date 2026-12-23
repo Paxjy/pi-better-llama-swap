@@ -59,6 +59,16 @@ test("pruneAskedIds drops IDs no longer live and only writes on change", () => {
   assert.deepEqual(loadSetupState(file).askedIds, {});
 });
 
+test("writeSettingsUrl creates a missing agent dir before writing", () => {
+  const dir = join(tmpDir(), "nested", "agent");
+  assert.equal(existsSync(dir), false);
+  const result = writeSettingsUrl(dir, "http://localhost:8080");
+  assert.deepEqual(result, { ok: true });
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, "settings.json"), "utf8")), {
+    "llama-swap": { url: "http://localhost:8080" },
+  });
+});
+
 test("writeSettingsUrl creates settings.json when missing", () => {
   const dir = tmpDir();
   const result = writeSettingsUrl(dir, "http://100.113.199.63:8080");

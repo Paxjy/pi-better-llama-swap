@@ -10,6 +10,7 @@
 //   GET  /__state   current mode + models
 //   GET  /__log     recorded requests
 //   POST /__reset   restore the default model set
+//   POST /__set-all-bare   strip enrichment from every model (llama-swap restart)
 //   POST /__add-bare { id }   add a never-loaded bare model
 //   POST /__set-mode { mode } "ok" | "http500" | "malformed" | "slow" | "slow-load"
 //
@@ -104,6 +105,16 @@ const server = http.createServer(async (req, res) => {
     mode = "ok";
     models = defaultModels();
     requests = [];
+    return sendJson(res, 200, { ok: true });
+  }
+  if (url.pathname === "/__set-all-bare" && req.method === "POST") {
+    // Simulate a llama-swap restart: detection cache lost, every model
+    // reports only id, meta.llamaswap.type, and status.
+    models = models.map((model) => ({
+      id: model.id,
+      meta: { llamaswap: { type: "model" } },
+      status: { value: "unloaded" },
+    }));
     return sendJson(res, 200, { ok: true });
   }
   if (url.pathname === "/__add-bare" && req.method === "POST") {
