@@ -12,29 +12,45 @@ from the server itself. This page explains the mechanics; for setup see
 pi starts
   └─ factory: loadConfig() (env > settings.json > defaults)
        └─ registerProviders(): one-shot GET {baseUrl}/v1/models per instance
+            ├─ success → write last-good snapshot to the sidecar cache
+            └─ failure → restore the sidecar cache (if any), else empty list
             └─ pi.registerProvider(name, { baseUrl: {root}/v1, models, refreshModels })
 
 pi refreshes models (or /model, or /llama-swap-refresh)
-  └─ refreshModels: GET /v1/models  (never POSTs, never persists)
+  └─ refreshModels: GET /v1/models  (never POSTs)
        └─ each entry → contextWindow + reasoning + thinkingLevelMap
 
 session_start
-  └─ re-discover; diff IDs / effort signatures against the previous refresh
-       ├─ new model IDs → one consent prompt (load → rediscover → unload)
-       └─ effort/context changes → notify (no prompt, no reload)
+  ├─ setup popup, only if no base URL is configured anywhere yet
+  │     (input → guarded write to settings.json → re-register)
+  └─ re-discover; diff IDs / effort signatures against the persisted
+       snapshot (or the previous refresh when the cache is disabled)
+       ├─ metadata mismatch → approval hold (confirm before applying live)
+       ├─ all previously-enriched models bare → restart notice (no prompt)
+       ├─ new bare IDs → one consent prompt (load → rediscover → unload),
+       │     asked once ever per ID (see "askedIds" below)
+       └─ later refreshes: effort/context changes → notify (no prompt, no reload)
 ```
 
-- **Live, not cached.** Every refresh fetches `GET /v1/models`. The extension
-  keeps no catalog on disk — only in-memory bookkeeping (previous IDs and
-  effort signatures) so it can spot new or changed models.
+- **Live first, cached as fallback.** Every refresh fetches
+  `GET /v1/models`. After each successful discovery the raw entries are
+  persisted to a sidecar file (`{agentDir}/pi-better-llama-swap-cache.json`,
+  keyed by `baseUrl`) so `/model` survives a llama-swap outage across pi
+  restarts. The offline phase and the factory fallback restore that
+  snapshot when no in-memory catalog exists; it is re-mapped through the
+  same `toPiModels` mapping, so `exclude` and fallback changes still
+  apply. Set `persistCache: false` / `LLAMA_SWAP_PERSIST_CACHE=0` to opt
+  out and get the old in-memory-only behavior. See
+  [Persistent last-good cache](#persistent-last-good-cache).
 - **Discovery never loads models.** llama-swap loads models lazily on chat
   requests, so a discovery POST would defeat lazy loading. The only POSTs
   are the consent-gated enrichment load and the unload that follows it.
 - **One provider per instance.** Re-registering replaces the provider with
   the same ID, so refreshes are idempotent. Hand-maintained `models.json`
   `modelOverrides` apply on top of whatever discovery returns.
-- **A down server never breaks pi.** Discovery failures return an empty
-  catalog and notify (throttled); pi starts normally with an empty provider.
+- **A down server never breaks pi.** Discovery failures return the last
+  good catalog (from memory, or from the sidecar cache on a fresh process)
+  and notify (throttled); pi starts normally even with an empty provider.
 
 ## The two-phase refresh
 
@@ -42,8 +58,48 @@ pi-ai always runs `refreshModels` twice per refresh: first with
 `allowNetwork: false` to restore cached state (publishing whatever is
 returned), then with `allowNetwork: true` for live discovery. Returning `[]`
 in the first phase would wipe the factory's initial models, so the
-extension serves its last successful discovery there and only fetches in
-the network phase.
+extension serves its last successful discovery there, and only fetches in
+the network phase. On a fresh process with no in-memory catalog, the
+offline phase restores the persisted sidecar cache instead of returning
+empty; the network phase then replaces it with live data on success (or
+leaves the restored catalog in place on failure). The extension never calls
+`context.publish` — persistence is the sidecar cache, not pi's store.
+
+## Persistent last-good cache
+
+With `persistCache` enabled (the default), every successful discovery
+writes a snapshot of the raw validated `/v1/models` entries plus a
+timestamp to `{agentDir}/pi-better-llama-swap-cache.json`, keyed by
+`baseUrl`, via an atomic temp-file + rename. Writes are best-effort: a
+failed write never breaks a refresh. Raw entries are stored (not pi
+`Model` objects) and re-mapped through `toPiModels` on restore, so
+`exclude`, context fallbacks, and `modelOverrides` all still apply.
+A successful-but-empty discovery overwrites the snapshot — live wins
+over stale. Corrupt JSON, a wrong schema version, or malformed entries
+are treated as "no cache", never a crash.
+
+The snapshot does three jobs:
+
+1. **Survive outages.** When llama-swap is unreachable at pi startup,
+   `/model` shows the last known catalog, and the warning names how old
+   the cache is ("showing the last known catalog from N h ago").
+2. **Diff against the last session.** The first successful refresh in a
+   process seeds its baseline from the snapshot, so changes made while
+   pi was closed — new IDs, dropped IDs, changed metadata — are detected
+   and handled (see the four cases in
+   [Refresh scenarios](#refresh-scenarios)).
+3. **Remember what was already asked.** A separate state file
+   (`{agentDir}/pi-better-llama-swap-state.json`) holds the setup-popup
+   dismissal flag and the `askedIds` set: model IDs whose load offer
+   the user already skipped. Skipping is recorded once, ever; load
+   failures are not — a failed load re-prompts next start.
+
+This is deliberately an extension-owned sidecar, not pi's native
+`context.publish({ persist })` store: pi's persisted models must be
+full pi-ai `Model` objects, which the pi-free mapping layer avoids.
+Migrating to pi-native persistence later is possible without touching
+the diffing or prompting logic — all cache I/O is isolated in
+[src/cache.ts](../src/cache.ts).
 
 ## Effort extraction → `thinkingLevelMap`
 
@@ -118,8 +174,10 @@ data, loaded or not — for those, use `models.json` `modelOverrides`.
 ## New-model load prompt
 
 When a refresh detects model IDs not seen in the previous successful
-refresh (the first-ever refresh is a baseline and never prompts), the
-extension asks once per model ID per extension instance on `session_start`
+refresh, or models whose entries are still bare (no usable context or
+effort metadata — including after a llama-swap restart wipes its
+detection cache under unchanged IDs), the extension asks once per model
+ID per extension instance on `session_start`
 (pi recreates the instance when sessions are replaced). The
 prompt is two-step: first *which* models — load all, choose individually
 (one confirm per model), or skip all — then, for batches of two or more,
@@ -164,8 +222,10 @@ If a known model's effort signature (effort words + `contextWindow`)
 changes between refreshes — for example after hand-pinning
 `capabilities.reasoning_efforts` in llama-swap's `config.yaml`, which wins
 over autodetection — the extension notifies (old → new) and applies the
-new set. It never prompts to load or auto-reloads a known model: a cached
-autodetection only refreshes on the next natural load.
+new set. It never prompts to load or auto-reloads a known model *for
+that change*: a cached autodetection only refreshes on the next natural
+load. (A known model whose entry is bare — no context/effort metadata —
+is a separate case: it is queued for the `session_start` load offer.)
 
 To force a re-probe on demand, use `/llama-swap-reprobe <modelId>`:
 unload → load → re-discover → unload. A failed or timed-out load also
@@ -185,30 +245,47 @@ What discovery actually compares between refreshes:
 - **The set of model IDs** (after the `exclude` filter).
 - **Each known model's effort signature**: the sorted list of
   `thinkingLevelMap` levels that map to a string, plus `contextWindow`.
+- **Whether the entry is enriched** (usable context/effort metadata),
+  compared against the persisted snapshot's enriched set.
 
 Everything else is invisible to change detection: `status`
 (`loaded` ↔ `unloaded`), the order efforts are listed in the payload, and
-the raw payload shape. Detection only runs after a baseline — the
-first-ever successful refresh establishes it and never prompts or
-notifies about changes. Bookkeeping is per extension instance: pi recreates
-it on session replacement, and a new pi process starts from scratch.
+the raw payload shape. With the cache enabled, the first successful
+refresh in a process diffs against the persisted snapshot, so changes
+since the last pi session are handled (see the four cases in
+[Persistent last-good cache](#persistent-last-good-cache)); with no
+snapshot at all, that first refresh is a pure baseline with no change
+notifications. Bare-model offers run on every successful refresh when
+there is no snapshot, and on new bare IDs when there is one — a live
+bare entry for a model that was enriched in the cache is "unknown",
+not "changed", and does not fire a signature diff. Bookkeeping is per
+extension instance: pi recreates it on session replacement; the
+persistent cache and `askedIds` are the only state that crosses
+processes.
 
 | What changed in the listing | Detected as | User-visible effect | Loads anything? |
 |---|---|---|---|
-| New ID (any state) | New model | One batched prompt on `session_start` | Only if you say yes |
-| Known ID, signature changed | Effort/context change | Notify (old → new) | Never |
+| New ID, bare | New model | One batched load prompt on `session_start` (asked once ever per ID) | Only if you say yes |
+| New ID, already enriched | New model | Silent — appears in `/model` | Never |
+| Known ID, signature changed (enriched in both) | Metadata mismatch | Approval hold: cached metadata served until you confirm the switch on `session_start` (or `/llama-swap-refresh`) | Never |
+| Known ID, signature changed, later refresh | Effort/context change | Notify (old → new), live values applied | Never |
+| All previously-enriched IDs bare now, same ID set | Likely llama-swap restart | One restart notice; no load prompt | Never |
+| Known ID, entry bare (others still enriched) | Bare | No prompt on startup; `/llama-swap-load` offers it on demand | Only if you say yes |
 | Known ID, status only | Nothing | Nothing | Never |
-| ID removed | Nothing | Silently gone from `/model` | Never |
-| Fetch failed / timed out / aborted | Error | Throttled warning; last good catalog kept for the offline phase | Never |
+| ID removed | Dropped | Silently gone from `/model` and pruned from the cache | Never |
+| Fetch failed / timed out / aborted | Error | Throttled warning; last good catalog kept (memory, then sidecar cache) | Never |
 | Valid empty list | Baseline / removal of all | "no models discovered" warning | Never |
 | Malformed entries mixed in | Skipped individually | Good entries still register | Never |
 
 ### 1. First contact — the baseline
 
 **1.1 Mixed catalog, server up.** First pi start: one `GET /v1/models`
-in the factory, then again on `session_start`. Whatever arrives is the
-baseline — enriched or bare, loaded or unloaded, no prompts, no change
-notifications.
+in the factory, then again on `session_start`. With no persisted
+snapshot yet, whatever arrives is the baseline for change detection —
+no change notifications. Bare models (no usable context or efforts)
+are queued for one batched load offer on `session_start`; enriched
+ones are not. The successful discovery is written to the sidecar
+cache, so the next start diffs against it.
 
 ```
 GET /v1/models → 5 models
@@ -221,11 +298,13 @@ GET /v1/models → 5 models
 ```
 
 **1.2 Server down at startup.** Connection refused (or timeout) during
-the factory discovery → provider is still registered, with an empty model
-list; pi starts normally. On `session_start`, the refresh fails again and
-a throttled warning fires. When llama-swap comes back, the next refresh
-returns the full catalog; because the first *successful* refresh is the
-baseline, none of those models trigger new-model prompts.
+the factory discovery → provider is still registered; pi starts normally.
+With a persisted snapshot, `/model` is populated from the cache and the
+warning names the cache age; with no snapshot yet, the model list is
+empty. On `session_start`, the refresh fails again and a throttled
+warning fires. When llama-swap comes back, the next refresh returns the
+full catalog; with no snapshot there were no change notifications, but
+any bare models in it are offered for enrichment on `session_start`.
 
 **1.3 Valid empty list (or every entry malformed).** A `200` with
 `"data": []` — or a payload where every entry is malformed and gets
@@ -364,7 +443,9 @@ and a throttled warning fires, but `state.models` and the ID/signature
 bookkeeping are left untouched — so the `allowNetwork: false` phase
 keeps serving the last good catalog, and when the server returns there
 are no false "new model" or "changed" reports. If the server is down at
-`session_start`, `notifyOutcome` warns once per 60s per state change.
+`session_start` in a fresh process, the sidecar cache is restored first,
+so `/model` still shows the last known catalog (the warning names its
+age); `notifyOutcome` warns once per 60s per state change.
 
 **5.2 Timeout or abort.** Same error path as 5.1; aborts are
 distinguished internally (`aborted: true`) rather than masquerading as
@@ -382,9 +463,13 @@ prompts, and change notifications alike.
 The healthy one refreshes, prompts, and notifies normally; the down one
 warns and keeps its last good catalog.
 
-**5.6 New pi process.** All bookkeeping resets. The first successful
-refresh is a fresh baseline, so models that were "new" last session do
-not re-prompt.
+**5.6 New pi process.** In-memory bookkeeping resets, but with
+`persistCache` on the first successful refresh diffs against the
+persisted snapshot instead of being a fresh baseline: new IDs prompt
+(once ever, via `askedIds`), metadata mismatches go through the
+approval hold, and a llama-swap restart surfaces as the restart
+notice. Only the cache-disabled path resets to a pure baseline with
+bare models offered again.
 
 ### 6. Explicit commands
 
@@ -411,6 +496,19 @@ sequential vs. parallel for two or more. Prompted-ID bookkeeping is not
 used, so an on-demand offer does not suppress a later session-start
 prompt. If no bare models remain, it just notifies that everything is
 already discovered.
+
+**6.5 `/llama-swap-setup`.** Re-runs the first-start setup popup on
+demand. The popup appears automatically at `session_start` only when
+no base URL is configured anywhere (no `LLAMA_SWAP_URL`, no
+`settings.url`, no `instances` — the localhost default does not count)
+and the user has not dismissed it. One input asks for the base URL;
+on save it is written into the `"llama-swap"` section of
+`settings.json` (timestamped backup, atomic rename, other keys
+preserved) and providers are re-registered from a fresh config. The
+apiKey is never asked for: if none is resolvable, the popup hints at
+`/login llama-swap`, which stores the key in pi's `auth.json`; the
+extension reads that file read-only as a fallback. Skipping records a
+dismissal so the popup does not reappear at later starts.
 
 ## Module map
 

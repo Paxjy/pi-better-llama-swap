@@ -20,9 +20,11 @@
  */
 
 import type { ExtensionAPI, ProviderConfig } from "@earendil-works/pi-coding-agent";
+import { loadCacheSnapshot, saveCacheSnapshot, type CacheSnapshot } from "./cache.ts";
 import { discoverModelsDetailed } from "./discover.ts";
-import { toPiModels, type PiModelConfig } from "./models.ts";
-import type { InstanceConfig, ResolvedConfig } from "./types.ts";
+import { isEnrichedEntry, toPiModels, type PiModelConfig } from "./models.ts";
+import { pruneAskedIds } from "./setup.ts";
+import type { InstanceConfig, LlamaSwapModelEntry, ResolvedConfig } from "./types.ts";
 
 /** Last-refresh outcome for one instance, for session_start/command reporting. */
 export interface RefreshState {
@@ -46,6 +48,17 @@ export interface RefreshOutcome {
   error: string | null;
   aborted: boolean;
   registered: boolean;
+  /** True when live discovery was held back and the cached catalog is
+   * being served instead (metadata-change approval pending). */
+  held: boolean;
+  /** True while a metadata change awaits the user's approval. */
+  mismatchPending: boolean;
+}
+
+export interface RefreshOptions {
+  /** Bypass the approval hold and apply live discovery. Used by
+   * `/llama-swap-refresh` and enrichment loads — explicit user actions. */
+  forceLive?: boolean;
 }
 
 interface EffortSignature {
@@ -58,10 +71,33 @@ export interface InstanceState extends RefreshState {
   models: PiModelConfig[];
   previousIds: Set<string>;
   previousSignatures: Map<string, EffortSignature>;
-  pendingNewIds: Set<string>;
+  /** IDs that carried usable metadata in the previous (cached or live)
+   * snapshot. Drives restart detection and the enriched-in-both rule. */
+  previousEnrichedIds: Set<string>;
+  /** IDs awaiting a load offer at `session_start`. On the first refresh
+   * with a prior cache snapshot only new bare IDs queue (only-on-change);
+   * on later refreshes every bare model queues (promptedIds gates). */
+  pendingOfferIds: Set<string>;
   pendingChanges: EffortChange[];
   promptedIds: Set<string>;
   hasBaseline: boolean;
+  /** True once the first refresh seeded its baseline from the cache. */
+  seededFromCache: boolean;
+  /** True once the on-disk cache was consulted this process. */
+  cacheLoaded: boolean;
+  /** The persisted snapshot this process seeded from, if any. */
+  persistedSnapshot: CacheSnapshot | null;
+  /** True while live metadata is held back pending approval (case 1). */
+  holdLive: boolean;
+  /** The diff awaiting approval, shown by the session_start confirm. */
+  pendingMismatch: EffortChange[];
+  /** True when `models` currently holds a restored cache snapshot. */
+  servedFromCache: boolean;
+  /** Age (ms) of the served cache snapshot, when `servedFromCache`. */
+  cacheAgeMs: number;
+  /** Set when a likely llama-swap restart was detected (case 2); the
+   * session_start handler drains it into a notification. */
+  pendingRestartNotice: boolean;
   /** Last outcome category notified, for state-change throttling in
    *  `extensions/index.ts`: only notify when the category changes
    *  (healthy → error/empty or back) or the throttle window has elapsed. */
@@ -75,11 +111,14 @@ export interface InstanceState extends RefreshState {
 
 export interface ProvidersHandle {
   states: Map<string, InstanceState>;
+  /** The config this handle was registered with. */
+  config: ResolvedConfig;
   refreshInstance(
     instance: InstanceConfig,
     signal?: AbortSignal,
+    options?: RefreshOptions,
   ): Promise<RefreshOutcome>;
-  refreshAll(signal?: AbortSignal): Promise<RefreshOutcome[]>;
+  refreshAll(signal?: AbortSignal, options?: RefreshOptions): Promise<RefreshOutcome[]>;
   getState(provider: string): InstanceState | undefined;
 }
 
@@ -125,12 +164,47 @@ export async function registerProviders(
    * refreshes (parallel enrichment, pi's own refresh racing a command)
    * never diff against stale bookkeeping or re-register concurrently.
    */
+  function toPiModelsFor(entries: readonly LlamaSwapModelEntry[]): PiModelConfig[] {
+    return toPiModels([...entries], {
+      contextWindowFallback: config.contextWindowFallback,
+      maxTokensFallback: config.maxTokensFallback,
+      excludePattern: config.excludePattern,
+    });
+  }
+
+  /** Seed the diffing baseline from a persisted snapshot. */
+  function seedFromSnapshot(state: InstanceState, snapshot: CacheSnapshot): void {
+    const snapshotModels = toPiModelsFor(snapshot.entries);
+    state.previousIds = new Set(snapshotModels.map((model) => model.id));
+    state.previousSignatures = new Map(snapshotModels.map((model) => [model.id, signature(model)]));
+    state.previousEnrichedIds = new Set(
+      snapshot.entries.filter(isEnrichedEntry).map((entry) => entry.id),
+    );
+    state.models = snapshotModels;
+    state.lastModelCount = snapshotModels.length;
+    state.persistedSnapshot = snapshot;
+    state.seededFromCache = true;
+    state.servedFromCache = true;
+    state.cacheAgeMs = Math.max(0, Date.now() - snapshot.discoveredAt);
+  }
+
+  /** Consult the on-disk cache once per process; serve it when empty. */
+  function tryRestoreCache(state: InstanceState): void {
+    if (state.cacheLoaded || !config.persistCache) return;
+    state.cacheLoaded = true;
+    const snapshot = loadCacheSnapshot(config.cacheFile, state.instance.baseUrl);
+    if (!snapshot) return;
+    seedFromSnapshot(state, snapshot);
+    if (state.models.length === 0) state.servedFromCache = false;
+  }
+
   function serializedRefresh(
     state: InstanceState,
     signal: AbortSignal | undefined,
     register: boolean,
+    options: RefreshOptions = {},
   ): Promise<RefreshOutcome> {
-    const run = state.refreshChain.then(() => performRefresh(state, signal, register));
+    const run = state.refreshChain.then(() => performRefresh(state, signal, register, options));
     state.refreshChain = run.then(
       () => undefined,
       () => undefined,
@@ -146,8 +220,12 @@ export async function registerProviders(
       // first (to restore cached state) and publishes whatever is returned —
       // returning [] here would wipe the factory's initial discovery. Serve
       // the last successful discovery instead; the network phase (allowNetwork
-      // true) refreshes live afterwards.
-      if (!context.allowNetwork) return state.models;
+      // true) refreshes live afterwards. On a fresh process with no in-memory
+      // catalog, fall back to the persisted last-good snapshot.
+      if (!context.allowNetwork) {
+        if (state.models.length === 0) tryRestoreCache(state);
+        return state.models;
+      }
       try {
         const outcome = await serializedRefresh(state, context.signal, false);
         // On failure (including aborts), keep /model populated with the last
@@ -178,7 +256,24 @@ export async function registerProviders(
     state: InstanceState,
     signal: AbortSignal | undefined,
     register: boolean,
+    options: RefreshOptions = {},
   ): Promise<RefreshOutcome> {
+    // Approval hold (case 1): serve the cached catalog without touching
+    // the network until the user approves the metadata change.
+    if (state.holdLive && !options.forceLive) {
+      return {
+        instance: state.instance,
+        models: state.models,
+        newIds: [],
+        changes: [],
+        error: null,
+        aborted: false,
+        registered: false,
+        held: true,
+        mismatchPending: true,
+      };
+    }
+
     const result = await discoverModelsDetailed({
       baseUrl: state.instance.baseUrl,
       signal,
@@ -189,6 +284,9 @@ export async function registerProviders(
       state.lastError = result.error;
       // Keep lastModelCount from the last success: /model still serves
       // that catalog, and the count must not read as "zero models".
+      // On a fresh process with nothing in memory, restore the persisted
+      // last-good snapshot so /model is not empty while llama-swap is down.
+      if (state.models.length === 0) tryRestoreCache(state);
       return {
         instance: state.instance,
         models: [],
@@ -197,25 +295,43 @@ export async function registerProviders(
         error: result.error,
         aborted: result.aborted,
         registered: false,
+        held: state.holdLive,
+        mismatchPending: false,
       };
     }
 
-    const models = toPiModels(result.entries, {
-      contextWindowFallback: config.contextWindowFallback,
-      maxTokensFallback: config.maxTokensFallback,
-      excludePattern: config.excludePattern,
-    });
+    const models = toPiModelsFor(result.entries);
     const currentIds = new Set(models.map((model) => model.id));
-    const isLater = state.hasBaseline;
+    const bareNow = new Set(
+      result.entries.filter((entry) => !isEnrichedEntry(entry)).map((entry) => entry.id),
+    );
+
+    // First successful refresh: seed the diffing baseline from the
+    // persisted snapshot when one exists, so changes since the last pi
+    // session are detected instead of swallowed as a fresh baseline.
+    if (!state.hasBaseline && !state.seededFromCache && config.persistCache) {
+      state.cacheLoaded = true;
+      const snapshot = loadCacheSnapshot(config.cacheFile, state.instance.baseUrl);
+      if (snapshot) seedFromSnapshot(state, snapshot);
+    }
+    const isLater = state.hasBaseline || state.seededFromCache;
     const newIds = isLater
       ? models.filter((model) => !state.previousIds.has(model.id)).map((model) => model.id)
       : [];
+    const removedIds = isLater
+      ? [...state.previousIds].filter((id) => !currentIds.has(id))
+      : [];
 
+    // Signature diffs only for models enriched in both snapshots: a live
+    // bare entry is "unknown", not "changed" (llama-swap lost its
+    // detection cache); case 2 handles that separately.
     const changes: EffortChange[] = [];
     if (isLater) {
       for (const model of models) {
         const oldSignature = state.previousSignatures.get(model.id);
-        if (!oldSignature) continue;
+        if (!oldSignature || !state.previousEnrichedIds.has(model.id)) continue;
+        const raw = result.entries.find((entry) => entry.id === model.id);
+        if (!raw || !isEnrichedEntry(raw)) continue;
         const newSignature = signature(model);
         if (!signaturesEqual(oldSignature, newSignature)) {
           changes.push({
@@ -229,19 +345,72 @@ export async function registerProviders(
       }
     }
 
-    for (const id of [...state.pendingNewIds]) {
-      if (!currentIds.has(id)) state.pendingNewIds.delete(id);
+    // Case 2: same ID set as the snapshot and every previously-enriched
+    // model is bare now — llama-swap likely restarted. Notify only.
+    if (
+      isLater &&
+      newIds.length === 0 &&
+      removedIds.length === 0 &&
+      state.previousEnrichedIds.size > 0 &&
+      [...state.previousEnrichedIds].every((id) => bareNow.has(id))
+    ) {
+      state.pendingRestartNotice = true;
     }
-    if (isLater) {
-      for (const id of newIds) state.pendingNewIds.add(id);
+
+    const firstWithSnapshot = state.seededFromCache && !state.hasBaseline;
+    // Case 1: metadata mismatch against the persisted snapshot — hold
+    // live discovery and keep serving the cached catalog until the
+    // user approves (session_start confirm or an explicit refresh).
+    if (changes.length > 0 && firstWithSnapshot && !options.forceLive) {
+      state.holdLive = true;
+      state.pendingMismatch = changes;
+      return {
+        instance: state.instance,
+        models: state.models,
+        newIds,
+        changes,
+        error: null,
+        aborted: false,
+        registered: false,
+        held: true,
+        mismatchPending: true,
+      };
+    }
+
+    for (const id of [...state.pendingOfferIds]) {
+      if (!currentIds.has(id)) state.pendingOfferIds.delete(id);
+    }
+    // Queue bare models. On the first refresh with a prior snapshot,
+    // only new bare IDs queue (only-on-change; enriched→bare is the
+    // notify-only restart case, bare-in-both was already offered).
+    // Otherwise every bare model queues — promptedIds gates repeats.
+    for (const entry of result.entries) {
+      if (!currentIds.has(entry.id) || isEnrichedEntry(entry)) continue;
+      if (firstWithSnapshot && !newIds.includes(entry.id)) continue;
+      state.pendingOfferIds.add(entry.id);
     }
     state.previousIds = currentIds;
     state.previousSignatures = new Map(models.map((model) => [model.id, signature(model)]));
+    state.previousEnrichedIds = new Set(
+      result.entries.filter(isEnrichedEntry).map((entry) => entry.id),
+    );
     state.hasBaseline = true;
     state.models = models;
     state.lastError = null;
     state.lastModelCount = models.length;
-    if (changes.length > 0) state.pendingChanges.push(...changes);
+    state.servedFromCache = false;
+    state.cacheAgeMs = 0;
+    if (changes.length > 0 && !options.forceLive) state.pendingChanges.push(...changes);
+    if (options.forceLive) {
+      state.holdLive = false;
+      state.pendingMismatch = [];
+    }
+    if (config.persistCache) {
+      // Case 4: dropped models leave the cache (and askedIds) with the
+      // live catalog; a successful-but-empty discovery writes empty.
+      pruneAskedIds(config.stateFile, state.instance.baseUrl, currentIds);
+      saveCacheSnapshot(config.cacheFile, state.instance.baseUrl, result.entries, Date.now());
+    }
 
     if (register) {
       try {
@@ -257,6 +426,8 @@ export async function registerProviders(
           error: message,
           aborted: false,
           registered: false,
+          held: false,
+          mismatchPending: false,
         };
       }
     }
@@ -269,6 +440,8 @@ export async function registerProviders(
       error: null,
       aborted: false,
       registered: register,
+      held: false,
+      mismatchPending: false,
     };
   }
 
@@ -278,10 +451,19 @@ export async function registerProviders(
       models: [],
       previousIds: new Set(),
       previousSignatures: new Map(),
-      pendingNewIds: new Set(),
+      previousEnrichedIds: new Set(),
+      pendingOfferIds: new Set(),
       pendingChanges: [],
       promptedIds: new Set(),
       hasBaseline: false,
+      seededFromCache: false,
+      cacheLoaded: false,
+      persistedSnapshot: null,
+      holdLive: false,
+      pendingMismatch: [],
+      servedFromCache: false,
+      cacheAgeMs: 0,
+      pendingRestartNotice: false,
       lastError: null,
       lastModelCount: 0,
       lastOutcomeCategory: null,
@@ -304,10 +486,14 @@ export async function registerProviders(
         error: message,
         aborted: false,
         registered: false,
+        held: false,
+        mismatchPending: false,
       };
     }
+    // Register whatever performRefresh left in state.models: live models,
+    // the restored cache snapshot, or [] when neither exists.
     try {
-      registerProvider(state, outcome.models);
+      registerProvider(state, state.models);
     } catch (error) {
       state.lastError = `Registration failed: ${errorMessage(error)}`;
     }
@@ -315,8 +501,9 @@ export async function registerProviders(
 
   return {
     states,
+    config,
     getState: (provider) => states.get(provider),
-    refreshInstance: async (instance, signal) => {
+    refreshInstance: async (instance, signal, options) => {
       const state = states.get(instance.provider);
       if (!state) {
         return {
@@ -327,15 +514,17 @@ export async function registerProviders(
           error: `Unknown provider: ${instance.provider}`,
           aborted: false,
           registered: false,
+          held: false,
+          mismatchPending: false,
         };
       }
-      return serializedRefresh(state, signal, true);
+      return serializedRefresh(state, signal, true, options);
     },
-    refreshAll: async (signal) => {
+    refreshAll: async (signal, options) => {
       const outcomes: RefreshOutcome[] = [];
       for (const state of states.values()) {
         try {
-          outcomes.push(await serializedRefresh(state, signal, true));
+          outcomes.push(await serializedRefresh(state, signal, true, options));
         } catch (error) {
           const message = `Refresh failed: ${errorMessage(error)}`;
           state.lastError = message;
@@ -348,6 +537,8 @@ export async function registerProviders(
             error: message,
             aborted: false,
             registered: false,
+            held: false,
+            mismatchPending: false,
           });
         }
       }

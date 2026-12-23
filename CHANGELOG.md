@@ -2,6 +2,30 @@
 
 All notable changes to this project are documented in this file.
 
+## [Unreleased]
+
+- Persistent last-good cache (on by default; `persistCache` /
+  `LLAMA_SWAP_PERSIST_CACHE`). Each successful discovery snapshots the
+  raw catalog to `{agentDir}/pi-better-llama-swap-cache.json`, so
+  `/model` still lists the last known models when llama-swap is
+  unreachable at startup — the warning names the cache age. The first
+  refresh of a new session diffs against the snapshot: changed
+  metadata holds the cached values until you approve the switch
+  (or run `/llama-swap-refresh`), a llama-swap restart (all models
+  bare again) gets one notice instead of a load prompt, new bare
+  models prompt once ever (skips are remembered), and dropped IDs
+  are pruned from the cache.
+- First-start setup popup: with no base URL configured anywhere,
+  `session_start` asks for one and writes it into `settings.json`
+  (timestamped backup, atomic rename). `/llama-swap-setup` re-runs
+  it. The apiKey is never asked for — keys set with
+  `/login <provider>` are now read read-only from `auth.json` as a
+  fallback (literal values only).
+- Bare models are queued for the `session_start` load offer on every
+  successful refresh, not just when their ID is new — after a
+  llama-swap restart the IDs are unchanged but the metadata cache
+  is gone again.
+
 ## [0.1.2] - 2026-12-22
 
 - Internal: notification wording extracted into a pure, unit-tested module

@@ -82,14 +82,15 @@ inference. Status as of the 0.1.0 verification (2026-12-21, pi 1.10.0):
    instead of killing the server (exit 0, empty provider, no crash).
 7. Changing `baseUrl` via `LLAMA_SWAP_URL` takes effect without code
    changes. ✅ Verified.
-8. A newly detected (bare) model triggers a one-time load prompt on the
-   next `session_start`: yes loads it, discovery then shows its
-   context/efforts, and it is unloaded again; no leaves everything
-   untouched; first-ever refresh never prompts;
-   `LLAMA_SWAP_PROMPT_LOAD=0` suppresses the prompt. ⚠️ Prompt/confirm
-   path verified via `/llama-swap-context`; the `session_start` new-ID
-   detection itself was not live-tested (requires adding a model to
-   llama-swap's `config.yaml`).
+8. A bare model — newly detected or bare again after a llama-swap
+   restart — triggers a one-time load prompt on the next
+   `session_start` (including the first refresh): yes loads it,
+   discovery then shows its context/efforts, and it is unloaded again;
+   no leaves everything untouched; `LLAMA_SWAP_PROMPT_LOAD=0`
+   suppresses the prompt. ✅ Bare-model queueing and the `session_start`
+   prompt verified via the isolated harness; new-ID detection against
+   a live llama-swap (adding a model to `config.yaml`) is still
+   untested live.
 9. Changing `capabilities.reasoning_efforts` for an existing model in
    llama-swap's `config.yaml` is picked up on the next refresh with a
    notify (old → new), no load prompt and no reload. ⚠️ Diff logic
@@ -115,6 +116,38 @@ inference. Status as of the 0.1.0 verification (2026-12-21, pi 1.10.0):
     (timeout/HTTP/connection) and failed cleanup unloads warn.
     ✅ Verified isolated (load-all, choose-individually, skip, parallel,
     slow-load timeout, all-enriched).
+15. Persistent last-good cache: after a successful discovery the
+    sidecar cache file is written; stopping llama-swap and restarting
+    pi still lists the cached models, with the warning naming the cache
+    age. ✅ Verified isolated (stub killed → `--list-models` served
+    cached context/thinking). `persistCache: false` writes no file.
+    ⚠️ Unit-tested (`cache.test.ts`, register restore); live
+    server-down restart not yet re-verified on the real host.
+16. Metadata mismatch against the cache (same ID, changed efforts or
+    context) holds the cached catalog at `session_start` until the user
+    approves the switch (confirm yes applies live; no keeps cached
+    metadata); `/llama-swap-refresh` and enrichment loads count as
+    approval. ✅ Verified isolated (hand-seeded stale cache → confirm →
+    No kept cached, `/llama-swap-refresh` applied live).
+17. Llama-swap restart case: same ID set, every previously-enriched
+    model bare → one restart notice, no load prompt. ✅ Unit-tested
+    (`pendingRestartNotice`); ⚠️ isolated/live notice not yet verified.
+18. New bare ID after a cached start prompts once ever: skipping
+    records a persistent `askedIds` flag and later starts do not
+    re-prompt; load failure does not set the flag. ✅ Unit-tested;
+    ⚠️ isolated once-ever flow not yet verified.
+19. Dropped IDs are pruned from the cache and from `/model` on the
+    next successful refresh. ✅ Unit-tested; ⚠️ isolated/live not yet
+    verified.
+20. First-start setup popup: with no base URL configured anywhere,
+    `session_start` asks for one; saving writes `url` into
+    `settings.json`'s `"llama-swap"` section (timestamped backup,
+    other keys preserved) and re-registers; skipping records a
+    dismissal; `/llama-swap-setup` re-runs it. ✅ Verified isolated
+    (dialog, write, backup, preservation). apiKey is never asked for;
+    `/login <provider>` keys are picked up read-only from `auth.json`
+    (literal values only). ✅ Unit-tested; ⚠️ live `/login` pickup
+    not yet verified.
 
 ## Publishing
 

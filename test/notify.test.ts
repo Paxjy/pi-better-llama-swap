@@ -11,7 +11,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { outcomeNotice, type DiscoveryOutcome } from "../src/notify.ts";
+import { formatAge, outcomeNotice, restartNotice, type DiscoveryOutcome } from "../src/notify.ts";
 
 const BASE: DiscoveryOutcome = {
   provider: "llama-swap",
@@ -68,4 +68,33 @@ test("successful discovery with zero models warns with the baseUrl", () => {
 
 test("healthy outcome produces no notice", () => {
   assert.equal(outcomeNotice(BASE), null);
+});
+
+test("serving a restored cache names its age instead of first-load wording", () => {
+  const notice = outcomeNotice({
+    ...BASE,
+    lastError: "Discovery failed: could not reach http://localhost:8080 (ECONNREFUSED)",
+    hasBaseline: false,
+    servedFromCache: true,
+    cacheAgeMs: 3 * 3_600_000,
+  });
+  assert.deepEqual(notice, {
+    message:
+      "llama-swap: could not reach http://localhost:8080 — showing last known catalog from 3 h ago; check the llama-swap URL (LLAMA_SWAP_URL or settings.json) and that llama-swap is running.",
+    type: "warning",
+  });
+});
+
+test("formatAge buckets minutes, hours, and days", () => {
+  assert.equal(formatAge(30_000), "less than a minute");
+  assert.equal(formatAge(90_000), "2 min");
+  assert.equal(formatAge(5 * 3_600_000), "5 h");
+  assert.equal(formatAge(2 * 86_400_000), "2 d");
+});
+
+test("restartNotice explains the lost detection cache and the remedies", () => {
+  const notice = restartNotice("llama-swap");
+  assert.equal(notice.type, "warning");
+  assert.match(notice.message, /restarted/);
+  assert.match(notice.message, /\/llama-swap-load/);
 });

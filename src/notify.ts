@@ -14,6 +14,10 @@ export interface DiscoveryOutcome {
   lastModelCount: number;
   /** True once any discovery has succeeded (first-load detection). */
   hasBaseline: boolean;
+  /** True when the currently served catalog is a restored cache snapshot. */
+  servedFromCache?: boolean;
+  /** Age (ms) of the served cache snapshot, when `servedFromCache`. */
+  cacheAgeMs?: number;
 }
 
 export interface OutcomeNotice {
@@ -27,9 +31,28 @@ export interface OutcomeNotice {
  * unreachable host, so it points at the config instead of the raw fetch
  * error; later failures keep the detailed error.
  */
+/** Human-readable age for a cache snapshot, e.g. "12 min", "3 h", "2 d". */
+export function formatAge(ageMs: number): string {
+  if (ageMs < 60_000) return "less than a minute";
+  if (ageMs < 3_600_000) return `${Math.max(1, Math.round(ageMs / 60_000))} min`;
+  if (ageMs < 86_400_000) return `${Math.round(ageMs / 3_600_000)} h`;
+  return `${Math.round(ageMs / 86_400_000)} d`;
+}
+
 export function outcomeNotice(outcome: DiscoveryOutcome): OutcomeNotice | null {
   const { provider, baseUrl } = outcome;
   if (outcome.lastError) {
+    // Serving a restored snapshot: say so, with its age, instead of
+    // implying /model is empty or that this is a first load.
+    if (outcome.servedFromCache) {
+      return {
+        message:
+          `${provider}: could not reach ${baseUrl} — showing last known catalog ` +
+          `from ${formatAge(outcome.cacheAgeMs ?? 0)} ago; check the llama-swap URL ` +
+          `(LLAMA_SWAP_URL or settings.json) and that llama-swap is running.`,
+        type: "warning",
+      };
+    }
     const firstLoadFailure =
       !outcome.hasBaseline && !/abort/i.test(outcome.lastError);
     return {
@@ -46,4 +69,17 @@ export function outcomeNotice(outcome: DiscoveryOutcome): OutcomeNotice | null {
     };
   }
   return null;
+}
+
+/** Notice for the likely-restart case: every previously-enriched model
+ * came back bare (llama-swap lost its detection cache). Notify only —
+ * the user can enrich via `/llama-swap-load` or normal use. */
+export function restartNotice(provider: string): OutcomeNotice {
+  return {
+    message:
+      `${provider}: models report no context/efforts — llama-swap likely restarted ` +
+      `and lost its detection cache. Use /llama-swap-load to re-discover, ` +
+      `or just use a model (its metadata appears on first load).`,
+    type: "warning",
+  };
 }

@@ -13,12 +13,19 @@
  */
 
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { loadConfig } from "../src/config.ts";
+import { dirname } from "node:path";
+import { DEFAULT_API_KEY, loadConfig, normalizeBaseUrl } from "../src/config.ts";
 import { discoverModelsDetailed } from "../src/discover.ts";
 import { enrichBatch, enrichModel, reprobeModel, type EnrichDeps } from "../src/enrich.ts";
 import { loadModel, unloadModel, type LoadFailureReason } from "../src/load.ts";
 import { isEnrichedEntry } from "../src/models.ts";
-import { outcomeNotice } from "../src/notify.ts";
+import { outcomeNotice, restartNotice } from "../src/notify.ts";
+import {
+  loadSetupState,
+  markSetupDismissed,
+  recordAskedIds,
+  writeSettingsUrl,
+} from "../src/setup.ts";
 import { registerProviders, type EffortChange, type InstanceState, type ProvidersHandle } from "../src/register.ts";
 import type { ResolvedConfig } from "../src/types.ts";
 
@@ -66,6 +73,11 @@ export default async function (pi: ExtensionAPI): Promise<void> {
       maxParallelLoads: 1,
       verbose: false,
       promptLoad: true,
+      persistCache: false,
+      cacheFile: "",
+      stateFile: "",
+      explicitlyConfigured: false,
+      hasInstances: false,
     };
   }
 
@@ -101,6 +113,8 @@ export default async function (pi: ExtensionAPI): Promise<void> {
       lastError: state.lastError,
       lastModelCount: state.lastModelCount,
       hasBaseline: state.hasBaseline,
+      servedFromCache: state.servedFromCache,
+      cacheAgeMs: state.cacheAgeMs,
     });
     if (!notice) {
       state.lastOutcomeCategory = "ok";
@@ -142,7 +156,9 @@ export default async function (pi: ExtensionAPI): Promise<void> {
       unload: unloadModel,
       discover: discoverModelsDetailed,
       refresh: (refreshSignal?: AbortSignal) =>
-        activeHandle.refreshInstance(state.instance, refreshSignal),
+        // An enrichment load is an explicit user action: apply live
+        // discovery even if a metadata-change hold is pending.
+        activeHandle.refreshInstance(state.instance, refreshSignal, { forceLive: true }),
     };
   }
 
@@ -224,7 +240,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     ctx: ExtensionContext,
     state: InstanceState,
     ids: string[],
-    options: { markPrompted: boolean },
+    options: { markPrompted: boolean; onSkipped?: (ids: string[]) => void },
   ): Promise<void> {
     if (!handle || ids.length === 0 || !ctx.hasUI) return;
     if (batchesInFlight.has(state.instance.provider)) {
@@ -250,12 +266,18 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     } catch {
       // Prompt at most once per model ID per extension instance — mark all, so a
       // repeated failure does not nag.
-      if (options.markPrompted) for (const id of ids) state.promptedIds.add(id);
+      if (options.markPrompted) {
+        for (const id of ids) state.promptedIds.add(id);
+        options.onSkipped?.(ids);
+      }
       ctx.ui.notify("llama-swap: load prompt failed", "warning");
       return;
     }
     if (mode === undefined || mode === "Skip all") {
-      if (options.markPrompted) for (const id of ids) state.promptedIds.add(id);
+      if (options.markPrompted) {
+        for (const id of ids) state.promptedIds.add(id);
+        options.onSkipped?.(ids);
+      }
       ctx.ui.notify(
         "llama-swap: left models unloaded; context/efforts will be discovered on first use.",
         "info",
@@ -281,8 +303,12 @@ export default async function (pi: ExtensionAPI): Promise<void> {
         }
         if (loadIt) selected.push(id);
       }
-      // All were offered; do not nag again this session.
-      if (options.markPrompted) for (const id of ids) state.promptedIds.add(id);
+      // All were offered; do not nag again this session. The ones the user
+      // declined count as skipped for the persistent asked flag.
+      if (options.markPrompted) {
+        for (const id of ids) state.promptedIds.add(id);
+        options.onSkipped?.(ids.filter((id) => !selected.includes(id)));
+      }
       if (selected.length === 0) {
         ctx.ui.notify("llama-swap: no models selected; left unloaded.", "info");
         return;
@@ -369,9 +395,125 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 
   async function promptNewModels(state: InstanceState, ctx: ExtensionContext): Promise<void> {
     if (!config.promptLoad || !handle) return;
-    const unprompted = [...state.pendingNewIds].filter((id) => !state.promptedIds.has(id));
+    let unprompted = [...state.pendingOfferIds].filter((id) => !state.promptedIds.has(id));
+    // Skipped new IDs stay skipped across pi restarts (persisted asked
+    // flag); only consulted when the cache is on.
+    if (config.persistCache) {
+      const asked = new Set(loadSetupState(config.stateFile).askedIds[state.instance.baseUrl] ?? []);
+      unprompted = unprompted.filter((id) => !asked.has(id));
+    }
     if (unprompted.length === 0 || !ctx.hasUI) return;
-    await selectAndEnrich(ctx, state, unprompted, { markPrompted: true });
+    await selectAndEnrich(ctx, state, unprompted, {
+      markPrompted: true,
+      onSkipped: config.persistCache
+        ? (ids) => {
+            recordAskedIds(config.stateFile, state.instance.baseUrl, ids);
+          }
+        : undefined,
+    });
+  }
+
+  /**
+   * First-start setup popup: ask for the base URL when nothing explicit
+   * is configured (the localhost default does not count). The apiKey is
+   * never asked for — users set it with pi's `/login` (auth.json);
+   * `loadConfig` picks it up read-only. Skipping is remembered so the
+   * popup does not reappear. Saving re-registers from a fresh config.
+   */
+  async function runSetup(ctx: ExtensionContext, options: { force?: boolean } = {}): Promise<void> {
+    if (!handle || !ctx.hasUI) return;
+    if (handle.config.hasInstances) {
+      if (options.force) {
+        ctx.ui.notify("llama-swap: base URL is set via the instances list in settings.json", "info");
+      }
+      return;
+    }
+    if (!options.force) {
+      if (handle.config.explicitlyConfigured) return;
+      if (loadSetupState(handle.config.stateFile).setupDismissed) return;
+    }
+    const current = handle.config.instances[0]?.baseUrl;
+    let input: string | undefined;
+    try {
+      input = await ctx.ui.input(
+        "llama-swap base URL",
+        current ?? "http://localhost:8080",
+        { timeout: DIALOG_TIMEOUT_MS },
+      );
+    } catch {
+      input = undefined;
+    }
+    if (input === undefined || input.trim() === "") {
+      markSetupDismissed(handle.config.stateFile);
+      ctx.ui.notify("llama-swap: kept current configuration", "info");
+      return;
+    }
+    const normalized = normalizeBaseUrl(input);
+    if (!normalized) {
+      ctx.ui.notify(`llama-swap: invalid base URL "${input}" — kept current configuration`, "warning");
+      return;
+    }
+    if (normalized === current) {
+      markSetupDismissed(handle.config.stateFile);
+      ctx.ui.notify(`llama-swap: already configured for ${normalized}`, "info");
+      return;
+    }
+    const result = writeSettingsUrl(dirname(handle.config.stateFile), normalized);
+    if (!result.ok) {
+      ctx.ui.notify(`llama-swap: setup failed — ${result.error}`, "error");
+      return;
+    }
+    const previousHandle = handle;
+    try {
+      const nextConfig = loadConfig({
+        log: (message) => console.error(`[pi-better-llama-swap] ${message}`),
+      });
+      handle = await registerProviders(pi, nextConfig);
+      config = nextConfig;
+    } catch {
+      handle = previousHandle;
+      ctx.ui.notify("llama-swap: setup saved, but re-registration failed", "error");
+      return;
+    }
+    ctx.ui.notify(`llama-swap: base URL set to ${normalized}`, "info");
+    if (handle.config.instances[0]?.apiKey === DEFAULT_API_KEY) {
+      ctx.ui.notify(
+        "llama-swap: no API key configured — run /login llama-swap to set one (local servers ignore it)",
+        "info",
+      );
+    }
+  }
+
+  /** Case 1 approval: live metadata differs from the cached snapshot.
+   * Yes applies it; no keeps serving the cached catalog until the next
+   * start or an explicit `/llama-swap-refresh`. */
+  async function confirmMismatchApproval(
+    ctx: ExtensionContext,
+    state: InstanceState,
+    changes: EffortChange[],
+  ): Promise<void> {
+    if (!handle || changes.length === 0) return;
+    let approved = false;
+    try {
+      approved = await ctx.ui.confirm(
+        "llama-swap metadata changed",
+        `llama-swap reports different context/efforts than last session:\n` +
+          changes.map(formatChange).join("\n") +
+          `\n\nRefresh /model to the live metadata? (No keeps the last known catalog.)`,
+        { timeout: DIALOG_TIMEOUT_MS },
+      );
+    } catch {
+      approved = false;
+    }
+    if (!approved) {
+      ctx.ui.notify(
+        "llama-swap: keeping last known metadata; /llama-swap-refresh to apply live",
+        "info",
+      );
+      return;
+    }
+    await handle.refreshInstance(state.instance, ctx.signal, { forceLive: true });
+    ctx.ui.notify("llama-swap: refreshed to live metadata", "info");
   }
 
   /**
@@ -416,7 +558,8 @@ export default async function (pi: ExtensionAPI): Promise<void> {
         ctx.ui.notify("llama-swap: extension failed to initialize", "error");
         return;
       }
-      const outcomes = await handle.refreshAll(ctx.signal);
+      // An explicit refresh is approval for any pending metadata hold.
+      const outcomes = await handle.refreshAll(ctx.signal, { forceLive: true });
       for (const outcome of outcomes) {
         const state = handle.getState(outcome.instance.provider);
         if (!state) continue;
@@ -430,6 +573,13 @@ export default async function (pi: ExtensionAPI): Promise<void> {
           drainChanges(ctx, state);
         }
       }
+    },
+  });
+
+  pi.registerCommand("llama-swap-setup", {
+    description: "Configure the llama-swap base URL (writes settings.json; api key via /login)",
+    handler: async (_args: string, ctx: ExtensionCommandContext): Promise<void> => {
+      await runSetup(ctx, { force: true });
     },
   });
 
@@ -491,7 +641,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
           load: loadModel,
           unload: unloadModel,
           refresh: (refreshSignal?: AbortSignal) =>
-            activeHandle.refreshInstance(state.instance, refreshSignal),
+            activeHandle.refreshInstance(state.instance, refreshSignal, { forceLive: true }),
         },
         modelId,
       );
@@ -631,12 +781,25 @@ export default async function (pi: ExtensionAPI): Promise<void> {
       ctx.ui.notify("llama-swap: extension failed to initialize", "error");
       return;
     }
+    await runSetup(ctx);
+    if (!handle) {
+      ctx.ui.notify("llama-swap: extension failed to initialize", "error");
+      return;
+    }
     const outcomes = await handle.refreshAll(ctx.signal);
     for (const outcome of outcomes) {
       const state = handle.getState(outcome.instance.provider);
       if (!state) continue;
+      if (outcome.mismatchPending && ctx.hasUI) {
+        await confirmMismatchApproval(ctx, state, state.pendingMismatch);
+      }
       notifyOutcome(ctx, state);
       drainChanges(ctx, state);
+      if (state.pendingRestartNotice && !outcome.error) {
+        state.pendingRestartNotice = false;
+        const notice = restartNotice(state.instance.provider);
+        ctx.ui.notify(notice.message, notice.type);
+      }
       await promptNewModels(state, ctx);
     }
   });

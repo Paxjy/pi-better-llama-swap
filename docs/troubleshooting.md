@@ -94,9 +94,11 @@ silently, by design.
 
 **Do I need to restart pi after adding a model to llama-swap's config?**
 No. `/llama-swap-refresh` (or the next `session_start`) picks it up.
-The first refresh of a new pi process is a baseline and never prompts;
-later refreshes prompt once per new ID per extension instance (pi
-recreates the instance when sessions are replaced).
+The first refresh of a new pi process queues bare models for the
+`session_start` offer (after a llama-swap restart the detection cache
+is gone, so known IDs can be bare again); each model is prompted at
+most once per extension instance (pi recreates the instance when
+sessions are replaced).
 
 **When do efforts and context appear?**
 On the model's first load: llama-swap probes the upstream and caches

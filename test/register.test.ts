@@ -13,9 +13,12 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { ExtensionAPI, ProviderConfig, ProviderModelConfig } from "@earendil-works/pi-coding-agent";
 import type { RefreshModelsContext } from "@earendil-works/pi-ai";
+import { loadCacheSnapshot, saveCacheSnapshot } from "../src/cache.ts";
 import { registerProviders, type ProvidersHandle } from "../src/register.ts";
 import type { ResolvedConfig } from "../src/types.ts";
 
@@ -33,6 +36,13 @@ const CONFIG: ResolvedConfig = {
   maxParallelLoads: 1,
   verbose: false,
   promptLoad: true,
+  // Cache disabled by default here so pre-existing tests stay hermetic;
+  // cache behavior tests opt in with fresh tmp files.
+  persistCache: false,
+  cacheFile: join(tmpdir(), "pi-better-register-cache.json"),
+  stateFile: join(tmpdir(), "pi-better-register-state.json"),
+  explicitlyConfigured: true,
+  hasInstances: false,
 };
 
 interface CapturedRegistration {
@@ -123,6 +133,13 @@ test("live refresh detects new model IDs and records pending new IDs", async () 
   try {
     const { pi, registrations } = fakePi();
     const handle = await registerProviders(pi, CONFIG);
+    // The fixture itself carries three bare models (no context, no
+    // efforts); the baseline refresh already queues them for an offer.
+    assert.deepEqual([...(handle.getState("llama-swap")?.pendingOfferIds ?? [])].sort(), [
+      "NemoChonk-Nano-95B-test",
+      "Qwen3.8-Flash-Next",
+      "Qwen4-35b-3a",
+    ]);
     const fixtureData = (FIXTURE as { data: unknown[] }).data;
     payload = { data: [...fixtureData, { id: "Brand-New-Model", meta: { llamaswap: { type: "model" } }, status: { value: "unloaded" } }] };
     const refresh = registrations[0].config.refreshModels;
@@ -130,7 +147,56 @@ test("live refresh detects new model IDs and records pending new IDs", async () 
     const models = await refresh(refreshContext(true));
     assert.equal(models.length, 6);
     assert.ok(models.some((model) => model.id === "Brand-New-Model"));
-    assert.deepEqual([...(handle.getState("llama-swap")?.pendingNewIds ?? [])], ["Brand-New-Model"]);
+    assert.deepEqual([...(handle.getState("llama-swap")?.pendingOfferIds ?? [])].sort(), [
+      "Brand-New-Model",
+      "NemoChonk-Nano-95B-test",
+      "Qwen3.8-Flash-Next",
+      "Qwen4-35b-3a",
+    ]);
+  } finally {
+    restore();
+  }
+});
+
+test("baseline refresh queues bare models for the session_start offer", async () => {
+  // After a llama-swap restart the detection cache is gone: IDs are
+  // unchanged but entries are bare. The first (baseline) refresh must
+  // still queue them — prompting is gated by promptedIds, not by
+  // "newness". Excluded bare models are not offered.
+  const payload = {
+    data: [
+      { id: "Bare-1B", meta: { llamaswap: { type: "model" } }, status: { value: "unloaded" } },
+      { id: "Enriched-8B", context_length: 131072, reasoning: { supported_efforts: ["low", "high"] } },
+      { id: "embedding-bare", meta: { llamaswap: { type: "model" } }, status: { value: "unloaded" } },
+    ],
+  };
+  const restore = stubFetch(() => jsonResponse(payload));
+  try {
+    const { pi } = fakePi();
+    const handle = await registerProviders(pi, { ...CONFIG, excludePattern: "embedding-.*" });
+    assert.deepEqual([...(handle.getState("llama-swap")?.pendingOfferIds ?? [])], ["Bare-1B"]);
+  } finally {
+    restore();
+  }
+});
+
+test("a known model that goes bare again is re-queued for the offer", async () => {
+  let payload: unknown = {
+    data: [
+      { id: "Enriched-8B", context_length: 131072, reasoning: { supported_efforts: ["low", "high"] } },
+    ],
+  };
+  const restore = stubFetch(() => jsonResponse(payload));
+  try {
+    const { pi, registrations } = fakePi();
+    const handle = await registerProviders(pi, CONFIG);
+    assert.deepEqual([...(handle.getState("llama-swap")?.pendingOfferIds ?? [])], []);
+    // llama-swap restart: same ID, metadata lost.
+    payload = { data: [{ id: "Enriched-8B", meta: { llamaswap: { type: "model" } }, status: { value: "unloaded" } }] };
+    const refresh = registrations[0].config.refreshModels;
+    assert.ok(refresh);
+    await refresh(refreshContext(true));
+    assert.deepEqual([...(handle.getState("llama-swap")?.pendingOfferIds ?? [])], ["Enriched-8B"]);
   } finally {
     restore();
   }
@@ -317,6 +383,166 @@ test("registerProviders keeps an empty provider when the server is down", async 
     await registerProviders(pi, CONFIG);
     assert.equal(registrations.length, 1);
     assert.deepEqual(registrations[0].config.models, []);
+  } finally {
+    restore();
+  }
+});
+
+// --- Persistent cache ---
+
+function configWithCache(overrides: Partial<ResolvedConfig> = {}): ResolvedConfig {
+  const dir = mkdtempSync(join(tmpdir(), "pi-better-register-cache-"));
+  return {
+    ...CONFIG,
+    persistCache: true,
+    cacheFile: join(dir, "cache.json"),
+    stateFile: join(dir, "state.json"),
+    ...overrides,
+  };
+}
+
+const enriched = (id: string, context: number, efforts: string[]) => ({
+  id,
+  context_length: context,
+  reasoning: { supported_efforts: efforts },
+});
+const bare = (id: string) => ({ id });
+
+function payload(entries: unknown[]): unknown {
+  return { data: entries };
+}
+
+test("successful discovery writes the cache snapshot", async () => {
+  const config = configWithCache();
+  const restore = stubFetch(() => jsonResponse(payload([enriched("M1", 65536, ["low", "high"])])));
+  try {
+    const { pi } = fakePi();
+    await registerProviders(pi, config);
+    const snap = loadCacheSnapshot(config.cacheFile, "http://localhost:8080");
+    assert.deepEqual(snap?.entries.map((e) => e.id), ["M1"]);
+    assert.ok((snap?.discoveredAt ?? 0) > 0);
+  } finally {
+    restore();
+  }
+});
+
+test("persistCache: false writes no cache file", async () => {
+  const config = configWithCache({ persistCache: false });
+  const restore = stubFetch(() => jsonResponse(payload([enriched("M1", 65536, ["low"])])));
+  try {
+    const { pi } = fakePi();
+    await registerProviders(pi, config);
+    assert.equal(loadCacheSnapshot(config.cacheFile, "http://localhost:8080"), null);
+  } finally {
+    restore();
+  }
+});
+
+test("failed discovery restores the persisted snapshot into the registration", async () => {
+  const config = configWithCache();
+  saveCacheSnapshot(config.cacheFile, "http://localhost:8080", [enriched("M1", 65536, ["low", "high"])], Date.now());
+  const restore = stubFetch(() => new Response("down", { status: 503 }));
+  try {
+    const { pi, registrations } = fakePi();
+    const handle = await registerProviders(pi, config);
+    assert.equal(registrations[0].config.models?.length, 1);
+    assert.equal((registrations[0].config.models?.[0] as { contextWindow: number }).contextWindow, 65536);
+    assert.equal(handle.getState("llama-swap")?.servedFromCache, true);
+    assert.notEqual(handle.getState("llama-swap")?.lastError, null);
+  } finally {
+    restore();
+  }
+});
+
+test("metadata mismatch against the cache holds live until approved", async () => {
+  const config = configWithCache();
+  saveCacheSnapshot(config.cacheFile, "http://localhost:8080", [enriched("M1", 65536, ["low", "high"])], Date.now());
+  const restore = stubFetch(() =>
+    jsonResponse(payload([enriched("M1", 32768, ["low", "medium", "high"])])),
+  );
+  try {
+    const { pi, registrations } = fakePi();
+    const handle = await registerProviders(pi, config);
+    const state = handle.getState("llama-swap");
+    assert.equal(state?.holdLive, true);
+    assert.equal(state?.models[0].contextWindow, 65536); // cached, not live
+    assert.equal((registrations[0].config.models?.[0] as { contextWindow: number }).contextWindow, 65536);
+    assert.equal(state?.pendingMismatch.length, 1);
+
+    // A plain refresh keeps holding.
+    const held = await handle.refreshInstance(config.instances[0]);
+    assert.equal(held.held, true);
+    assert.equal(held.models[0].contextWindow, 65536);
+
+    // Explicit approval applies live and rewrites the cache.
+    const applied = await handle.refreshInstance(config.instances[0], undefined, { forceLive: true });
+    assert.equal(applied.held, false);
+    assert.equal(applied.models[0].contextWindow, 32768);
+    assert.equal(state?.holdLive, false);
+    assert.equal(loadCacheSnapshot(config.cacheFile, "http://localhost:8080")?.entries[0].context_length, 32768);
+  } finally {
+    restore();
+  }
+});
+
+test("all previously-enriched models bare again is a restart notice, not a prompt", async () => {
+  const config = configWithCache();
+  saveCacheSnapshot(config.cacheFile, "http://localhost:8080", [enriched("M1", 65536, ["low", "high"])], Date.now());
+  const restore = stubFetch(() => jsonResponse(payload([bare("M1")])));
+  try {
+    const { pi } = fakePi();
+    const handle = await registerProviders(pi, config);
+    const state = handle.getState("llama-swap");
+    assert.equal(state?.pendingRestartNotice, true);
+    assert.equal(state?.holdLive, false);
+    assert.equal(state?.models[0].contextWindow, 128_000); // fallback, applied live
+    assert.deepEqual([...(state?.pendingOfferIds ?? [])], []);
+  } finally {
+    restore();
+  }
+});
+
+test("first refresh with a cache queues only new bare IDs", async () => {
+  const config = configWithCache();
+  saveCacheSnapshot(
+    config.cacheFile,
+    "http://localhost:8080",
+    [enriched("M1", 65536, ["low", "high"]), bare("Old-Bare")],
+    Date.now(),
+  );
+  const restore = stubFetch(() =>
+    jsonResponse(
+      payload([enriched("M1", 65536, ["low", "high"]), bare("Old-Bare"), bare("New-Bare")]),
+    ),
+  );
+  try {
+    const { pi } = fakePi();
+    const handle = await registerProviders(pi, config);
+    const state = handle.getState("llama-swap");
+    // Old-Bare was already bare in the snapshot; only the new one queues.
+    assert.deepEqual([...(state?.pendingOfferIds ?? [])], ["New-Bare"]);
+    assert.equal(state?.pendingRestartNotice, false);
+  } finally {
+    restore();
+  }
+});
+
+test("successful refresh prunes dropped models from the cache", async () => {
+  const config = configWithCache();
+  saveCacheSnapshot(
+    config.cacheFile,
+    "http://localhost:8080",
+    [enriched("M1", 65536, ["low"]), enriched("Gone", 32768, ["low"])],
+    Date.now(),
+  );
+  const restore = stubFetch(() => jsonResponse(payload([enriched("M1", 65536, ["low"])])));
+  try {
+    const { pi } = fakePi();
+    await registerProviders(pi, config);
+    assert.deepEqual(
+      loadCacheSnapshot(config.cacheFile, "http://localhost:8080")?.entries.map((e) => e.id),
+      ["M1"],
+    );
   } finally {
     restore();
   }

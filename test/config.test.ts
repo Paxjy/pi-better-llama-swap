@@ -15,7 +15,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { DEFAULT_EXCLUDE_PATTERN, loadConfig, normalizeInstance } from "../src/config.ts";
 
 function tempAgentDir(settings?: unknown): string {
@@ -32,6 +32,11 @@ test("loadConfig falls back to defaults on missing settings", () => {
   assert.equal(config.instances[0].baseUrl, "http://localhost:8080");
   assert.equal(config.instances[0].provider, "llama-swap");
   assert.equal(config.instances[0].apiKey, "llama-server");
+  assert.equal(config.persistCache, true);
+  assert.equal(config.explicitlyConfigured, false);
+  assert.equal(config.hasInstances, false);
+  assert.equal(config.cacheFile, join(dirname(config.stateFile), "pi-better-llama-swap-cache.json"));
+  assert.ok(config.stateFile.endsWith("pi-better-llama-swap-state.json"));
   assert.equal(config.contextWindowFallback, 128_000);
   assert.equal(config.maxTokensFallback, 32_768);
   assert.equal(config.fetchTimeoutMs, 10_000);
@@ -296,4 +301,117 @@ test("loadConfig parses boolean env flags and requires booleans in the file", ()
     loadConfig({ env: {}, agentDir: tempAgentDir({ "llama-swap": { promptLoad: "false" } }) }).promptLoad,
     true,
   );
+});
+
+test("persistCache resolves env > file > default, file-only under instances", () => {
+  assert.equal(loadConfig({ env: {}, agentDir: tempAgentDir({}) }).persistCache, true);
+  assert.equal(
+    loadConfig({ env: {}, agentDir: tempAgentDir({ "llama-swap": { persistCache: false } }) }).persistCache,
+    false,
+  );
+  assert.equal(
+    loadConfig({
+      env: { LLAMA_SWAP_PERSIST_CACHE: "1" },
+      agentDir: tempAgentDir({ "llama-swap": { persistCache: false } }),
+    }).persistCache,
+    true,
+  );
+  const logged: string[] = [];
+  assert.equal(
+    loadConfig({
+      env: { LLAMA_SWAP_PERSIST_CACHE: "maybe" },
+      agentDir: tempAgentDir({}),
+      log: (message) => logged.push(message),
+    }).persistCache,
+    true,
+  );
+  assert.ok(logged.some((message) => message.includes("LLAMA_SWAP_PERSIST_CACHE")));
+  // Instances: env does not overlay.
+  assert.equal(
+    loadConfig({
+      env: { LLAMA_SWAP_PERSIST_CACHE: "0" },
+      agentDir: tempAgentDir({ "llama-swap": { instances: [{ url: "http://x:8080" }] } }),
+    }).persistCache,
+    true,
+  );
+});
+
+test("explicitlyConfigured is true only for explicit baseUrl sources", () => {
+  assert.equal(loadConfig({ env: {}, agentDir: tempAgentDir({}) }).explicitlyConfigured, false);
+  assert.equal(
+    loadConfig({ env: { LLAMA_SWAP_URL: "http://env:8080" }, agentDir: tempAgentDir({}) }).explicitlyConfigured,
+    true,
+  );
+  assert.equal(
+    loadConfig({ env: {}, agentDir: tempAgentDir({ "llama-swap": { url: "http://file:8080" } }) })
+      .explicitlyConfigured,
+    true,
+  );
+  const withInstances = loadConfig({
+    env: {},
+    agentDir: tempAgentDir({ "llama-swap": { instances: [{ url: "http://x:8080" }] } }),
+  });
+  assert.equal(withInstances.explicitlyConfigured, true);
+  assert.equal(withInstances.hasInstances, true);
+});
+
+function tempAgentDirWithAuth(auth: unknown): string {
+  const dir = tempAgentDir();
+  writeFileSync(join(dir, "auth.json"), typeof auth === "string" ? auth : JSON.stringify(auth));
+  return dir;
+}
+
+test("apiKey falls back to a literal auth.json entry for the provider", () => {
+  const config = loadConfig({
+    env: {},
+    agentDir: tempAgentDirWithAuth({ "llama-swap": { type: "api_key", key: "from-auth" } }),
+  });
+  assert.equal(config.instances[0].apiKey, "from-auth");
+});
+
+test("auth.json reference keys and corrupt files are ignored", () => {
+  for (const key of ["$LLAMA_KEY", "${LLAMA_KEY}", "!cat ~/.key"]) {
+    const config = loadConfig({
+      env: {},
+      agentDir: tempAgentDirWithAuth({ "llama-swap": { type: "api_key", key } }),
+    });
+    assert.equal(config.instances[0].apiKey, "llama-server", `reference key ${key} must be ignored`);
+  }
+  assert.equal(
+    loadConfig({ env: {}, agentDir: tempAgentDirWithAuth("{ broken") }).instances[0].apiKey,
+    "llama-server",
+  );
+  assert.equal(
+    loadConfig({
+      env: {},
+      agentDir: tempAgentDirWithAuth({ "llama-swap": { type: "oauth", access: "x" } }),
+    }).instances[0].apiKey,
+    "llama-server",
+  );
+});
+
+test("env and settings apiKey win over auth.json", () => {
+  const dir = tempAgentDirWithAuth({ "llama-swap": { type: "api_key", key: "from-auth" } });
+  assert.equal(loadConfig({ env: { LLAMA_SWAP_API_KEY: "from-env" }, agentDir: dir }).instances[0].apiKey, "from-env");
+  const dir2 = tempAgentDir({ "llama-swap": { apiKey: "from-settings" } });
+  writeFileSync(join(dir2, "auth.json"), JSON.stringify({ "llama-swap": { type: "api_key", key: "from-auth" } }));
+  assert.equal(loadConfig({ env: {}, agentDir: dir2 }).instances[0].apiKey, "from-settings");
+});
+
+test("instances without apiKey fall back to auth.json by provider ID", () => {
+  const dir = tempAgentDirWithAuth({
+    "llama-swap": { type: "api_key", key: "auth-a" },
+    "llama-swap-2": { type: "api_key", key: "auth-b" },
+  });
+  writeFileSync(
+    join(dir, "settings.json"),
+    JSON.stringify({
+      "llama-swap": {
+        instances: [{ url: "http://a:8080", provider: "llama-swap" }, { url: "http://b:8080", provider: "llama-swap-2", apiKey: "explicit" }],
+      },
+    }),
+  );
+  const inst = loadConfig({ env: {}, agentDir: dir });
+  assert.equal(inst.instances[0].apiKey, "auth-a");
+  assert.equal(inst.instances[1].apiKey, "explicit");
 });

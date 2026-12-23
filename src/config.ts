@@ -89,7 +89,8 @@ function booleanValue(value: unknown): boolean | undefined {
   return undefined;
 }
 
-function normalizeBaseUrl(value: unknown): string | null {
+/** Normalize a base URL: no trailing slash, must not end in `/v1`, http(s) only. */
+export function normalizeBaseUrl(value: unknown): string | null {
   if (typeof value !== "string" || value.trim() === "") return null;
   const normalized = value.trim().replace(/\/+$/, "");
   if (/\/v1$/i.test(normalized)) return null;
@@ -163,10 +164,34 @@ function resolveExclude(
  * `instances` list is present. In that case the list defines the structure and
  * environment variables do not apply.
  */
+/**
+ * Read a provider's literal apiKey from pi's `auth.json` (written by
+ * `/login`). Read-only: the extension never writes this file. Reference
+ * values (`!command` / `$VAR`) are pi's to resolve for chat traffic and
+ * are ignored here; missing/corrupt files yield no value. Never throws
+ * and never logs the key.
+ */
+function readAuthApiKey(agentDir: string, providerId: string): string | undefined {
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(join(agentDir, "auth.json"), "utf8"));
+    if (!isRecord(parsed)) return undefined;
+    const entry = parsed[providerId];
+    if (!isRecord(entry) || entry.type !== "api_key" || typeof entry.key !== "string") {
+      return undefined;
+    }
+    const key = entry.key.trim();
+    if (key === "" || key.startsWith("!") || key.startsWith("$")) return undefined;
+    return key;
+  } catch {
+    return undefined;
+  }
+}
+
 export function loadConfig(options: LoadConfigOptions = {}): ResolvedConfig {
   const env = options.env ?? process.env;
   const log = options.log ?? (() => {});
-  const settings = readSettings(resolveAgentDir(options.agentDir, env));
+  const agentDir = resolveAgentDir(options.agentDir, env);
+  const settings = readSettings(agentDir);
   const hasInstances = Object.prototype.hasOwnProperty.call(settings, "instances");
 
   let instances: InstanceConfig[] = [];
@@ -178,6 +203,7 @@ export function loadConfig(options: LoadConfigOptions = {}): ResolvedConfig {
   let maxParallelLoads: number;
   let verbose: boolean;
   let promptLoad: boolean;
+  let persistCache: boolean;
 
   if (hasInstances) {
     // A structured list is authoritative; env vars deliberately do not overlay it.
@@ -186,6 +212,11 @@ export function loadConfig(options: LoadConfigOptions = {}): ResolvedConfig {
       for (const raw of settings.instances) {
         const instance = normalizeInstance(raw, log);
         if (!instance) continue;
+        // Instances without an explicit apiKey fall back to pi's auth.json
+        // (set via `/login <provider>`), then to the dummy default.
+        if (!isRecord(raw) || typeof raw.apiKey !== "string" || raw.apiKey === "") {
+          instance.apiKey = readAuthApiKey(agentDir, instance.provider) ?? instance.apiKey;
+        }
         if (seenProviders.has(instance.provider)) {
           log(`Ignoring duplicate llama-swap provider ID: ${instance.provider}`);
           continue;
@@ -211,6 +242,7 @@ export function loadConfig(options: LoadConfigOptions = {}): ResolvedConfig {
       parallelLoadsValue(settings.maxParallelLoads) ?? DEFAULT_MAX_PARALLEL_LOADS;
     verbose = typeof settings.verbose === "boolean" ? settings.verbose : false;
     promptLoad = typeof settings.promptLoad === "boolean" ? settings.promptLoad : true;
+    persistCache = typeof settings.persistCache === "boolean" ? settings.persistCache : true;
   } else {
     // Try URL candidates in precedence order and take the first that
     // normalizes. An invalid env URL must not shadow a valid settings.url
@@ -228,11 +260,18 @@ export function loadConfig(options: LoadConfigOptions = {}): ResolvedConfig {
       }
       log(`Ignoring an invalid ${source} (${value}); using the next configured value`);
     }
+    const provider =
+      typeof env.LLAMA_SWAP_PROVIDER === "string" && env.LLAMA_SWAP_PROVIDER.trim() !== ""
+        ? env.LLAMA_SWAP_PROVIDER.trim()
+        : typeof settings.provider === "string" && settings.provider.trim() !== ""
+          ? settings.provider.trim()
+          : DEFAULT_PROVIDER;
     const flat = normalizeInstance(
       {
         url: chosenUrl ?? DEFAULT_BASE_URL,
-        provider: env.LLAMA_SWAP_PROVIDER ?? settings.provider ?? DEFAULT_PROVIDER,
-        apiKey: env.LLAMA_SWAP_API_KEY ?? settings.apiKey ?? DEFAULT_API_KEY,
+        provider,
+        // env > settings > pi's auth.json (set via `/login`) > dummy default.
+        apiKey: env.LLAMA_SWAP_API_KEY || settings.apiKey || readAuthApiKey(agentDir, provider),
       },
       log,
     );
@@ -273,7 +312,19 @@ export function loadConfig(options: LoadConfigOptions = {}): ResolvedConfig {
     }
     promptLoad =
       envPromptLoad ?? (typeof settings.promptLoad === "boolean" ? settings.promptLoad : true);
+
+    const envPersistCache = booleanValue(env.LLAMA_SWAP_PERSIST_CACHE);
+    if (env.LLAMA_SWAP_PERSIST_CACHE !== undefined && envPersistCache === undefined) {
+      log("Ignoring an invalid LLAMA_SWAP_PERSIST_CACHE value");
+    }
+    persistCache =
+      envPersistCache ?? (typeof settings.persistCache === "boolean" ? settings.persistCache : true);
   }
+
+  const explicitlyConfigured = hasInstances
+    ? instances.length > 0
+    : (typeof env.LLAMA_SWAP_URL === "string" && env.LLAMA_SWAP_URL !== "") ||
+      (typeof settings.url === "string" && settings.url !== "");
 
   return {
     instances,
@@ -285,6 +336,11 @@ export function loadConfig(options: LoadConfigOptions = {}): ResolvedConfig {
     maxParallelLoads,
     verbose,
     promptLoad,
+    persistCache,
+    cacheFile: join(agentDir, "pi-better-llama-swap-cache.json"),
+    stateFile: join(agentDir, "pi-better-llama-swap-state.json"),
+    explicitlyConfigured,
+    hasInstances: hasInstances && Array.isArray(settings.instances) && settings.instances.length > 0,
   };
 }
 

@@ -59,20 +59,23 @@ pi starts
             └─ pi.registerProvider(name, { baseUrl: {root}/v1, models, refreshModels })
 
 pi refreshes models (or /model, /llama-swap-refresh)
-  └─ refreshModels: GET /v1/models  (never POSTs, never persists)
+  └─ refreshModels: GET /v1/models  (never POSTs)
        └─ each entry → contextWindow + reasoning + thinkingLevelMap
 
 session_start
-  └─ re-discover; diff IDs/efforts against the previous refresh
-       ├─ new model IDs → one consent prompt (load → rediscover → unload)
-       └─ effort/context changes → notify (no prompt, no reload)
+  └─ re-discover; diff IDs/efforts against the persisted last-good cache
+       ├─ metadata changed → approval hold (confirm before switching)
+       ├─ new bare IDs → one consent prompt (load → rediscover → unload)
+       └─ later refreshes: effort/context changes → notify (no prompt, no reload)
 ```
 
 Key points:
 
-- **Live, not cached.** Every refresh fetches `GET /v1/models`. The extension
-  keeps no catalog on disk — only in-memory bookkeeping (previous IDs and
-  effort signatures) so it can spot new or changed models.
+- **Live first, cached as fallback.** Every refresh fetches
+  `GET /v1/models`; each success is snapshotted to a sidecar cache file
+  (opt out with `persistCache: false`) so `/model` survives a llama-swap
+  outage across pi restarts and new sessions diff against the previous
+  session's metadata.
 - **Discovery never loads models.** The only POSTs are the consent-gated
   enrichment load and the unload that follows it.
 - **One provider per instance.** Re-registering replaces the provider with the
@@ -115,7 +118,12 @@ migration from `@sidshaytay/pi-llama-swap`.)
 Config file (`"llama-swap"` section in `~/.pi/agent/settings.json`, or the
 directory in `PI_CODING_AGENT_DIR`) plus environment variables; env vars take
 precedence over the file, which takes precedence over built-in defaults.
-The extension never writes your config files.
+The extension never writes your config files, except the first-start setup
+popup, which merges `url` into `settings.json` only after you save it in
+the dialog (with a timestamped backup). If no base URL is configured
+anywhere, the popup asks for one on first start; `/llama-swap-setup`
+re-runs it. The apiKey is never asked for: a key set with
+`/login <provider>` is picked up read-only from `auth.json`.
 
 Flat form (single instance):
 
@@ -129,6 +137,7 @@ Flat form (single instance):
     "maxTokens": 32768,
     "exclude": "embedding|tts|...",
     "promptLoad": true,
+    "persistCache": true,
     "timeoutMs": 10000,
     "verbose": false
   }
@@ -168,6 +177,14 @@ without a trailing slash (trailing slashes are stripped).
 | Max parallel enrichment loads | `maxParallelLoads` | `LLAMA_SWAP_MAX_PARALLEL_LOADS` | `1` |
 | Verbose debug logging | `verbose` | `LLAMA_SWAP_VERBOSE=1` | `false` |
 | Ask before loading new models | `promptLoad` | `LLAMA_SWAP_PROMPT_LOAD=0` | `true` |
+| Persist last-good catalog between pi starts | `persistCache` | `LLAMA_SWAP_PERSIST_CACHE=0` | `true` |
+
+`persistCache` keeps the last successful discovery in
+`{agentDir}/pi-better-llama-swap-cache.json`, so `/model` still shows the
+last known catalog when llama-swap is unreachable at startup, and the
+first refresh of a new session diffs against the previous session's
+metadata (changed metadata asks before switching; new bare models prompt
+once ever; dropped models are pruned).
 
 ## Commands
 
@@ -177,8 +194,9 @@ without a trailing slash (trailing slashes are stripped).
 | `/llama-swap-load` | Enriches models with *missing* metadata, in a batch you pick. |
 | `/llama-swap-reprobe <modelId>` | Forces *one* model to be re-probed when its cached metadata is stale. |
 | `/llama-swap-context <modelId>` | Shows (or discovers) one model's context. |
+| `/llama-swap-setup` | Re-runs the first-start base URL popup (writes `url` to `settings.json`). |
 
-The extension registers four commands:
+The extension registers five commands:
 
 - **`/llama-swap-refresh`** — Re-discover every configured instance with
   `GET /v1/models` and re-register the providers immediately, so `/model`
@@ -209,6 +227,12 @@ The extension registers four commands:
   re-discovers, and unloads it again (same keep-loaded rules as the load
   prompt) so the real size is set in pi. Unknown IDs are reported, not
   loaded.
+- **`/llama-swap-setup`** — Re-run the first-start setup popup. It asks
+  for the llama-swap base URL and writes it into the `"llama-swap"`
+  section of `settings.json` (timestamped backup, other keys preserved),
+  then re-registers providers. It also runs automatically on
+  `session_start` when no base URL is configured anywhere. The apiKey is
+  never asked for — set it with `/login <provider>` instead.
 
 ## Overriding one model
 

@@ -62,6 +62,8 @@ relying on them.
 │   ├── efforts.ts     # effort extraction + thinkingLevelMap construction (pure)
 │   ├── models.ts      # llama-swap entry → pi-ai Model mapping (pure)
 │   ├── notify.ts      # outcome-notice wording (first-load hint vs. raw error, pure)
+│   ├── cache.ts       # persistent last-good catalog sidecar (pi-free, atomic writes)
+│   ├── setup.ts       # setup/asked-ids state file + guarded settings.json url write
 │   └── register.ts    # pi-facing: ResolvedConfig → pi.registerProvider calls
 ├── scripts/           # disposable isolated pi + stub llama-swap harness (not published)
 │   ├── isolated-pi.sh     # list / ui / cleanup against a throwaway agent dir
@@ -74,13 +76,16 @@ relying on them.
 │   ├── efforts.test.ts
 │   ├── models.test.ts
 │   ├── notify.test.ts
+│   ├── cache.test.ts
+│   ├── setup.test.ts
 │   ├── register.test.ts
 │   └── fixtures/      # recorded real /v1/models payloads (see "Testing")
 └── .gitignore
 ```
 
 Keep `src/` pure and pi-free where possible (no `ExtensionAPI` imports in `types.ts`,
-`config.ts`, `discover.ts`, `efforts.ts`, `models.ts`, `notify.ts`) so the logic is unit-testable without pi.
+`config.ts`, `discover.ts`, `efforts.ts`, `models.ts`, `notify.ts`, `cache.ts`,
+`setup.ts`) so the logic is unit-testable without pi.
 Only `extensions/index.ts` and `src/register.ts` may import pi types.
 
 ### Adding new files
@@ -115,9 +120,14 @@ and its own `test/` file). When adding one, all of the following apply:
 - **Never crash pi.** A down, slow, or malformed llama-swap must not break startup. `refreshModels`
   catches all errors, returns `[]`, and notifies via `ctx.ui` (if available). Discovery is
   best-effort; pi must start with an empty provider.
-- **Never persist discovered models.** The catalog is live. Return models from `refreshModels`
-  without `context.publish({ persist })`. Hand-maintained `models.json` `modelOverrides` must
-  keep applying on top of refresh — do not fight them.
+- **Persist only the last-good snapshot, never a live catalog.** Discovery stays live:
+  every network refresh fetches `GET /v1/models`. The one exception is the opt-out
+  (`persistCache`, default on) sidecar cache in `src/cache.ts` — raw validated entries
+  plus a timestamp, written atomically after each successful discovery and re-mapped
+  through `toPiModels` on restore, so `exclude`/fallbacks still apply. Never call
+  `context.publish({ persist })` (pi's store needs full pi-ai `Model` objects; migration
+  there is a future decision, not a current one). Hand-maintained `models.json`
+  `modelOverrides` must keep applying on top of refresh — do not fight them.
 - **Discovery must not load models.** Only `GET /v1/models` in `refreshModels` and the
   factory. The sole exception is the consent-gated load prompt (see "New-model load prompt"
   below): an explicit `ctx.ui.confirm()` yes from the user, in a command/`session_start`
@@ -132,9 +142,13 @@ and its own `test/` file). When adding one, all of the following apply:
 - **Never hardcode model IDs, context sizes, or effort sets.** Everything comes from the live
   payload or config. No model-specific branches; upstream differences are handled by
   "no effort data → `reasoning: false`, no map" plus user overrides.
-- **No secrets in code or logs.** `apiKey` comes only from env/config, defaulting to a dummy
-  local value. Never log the key, full request payloads, or prompt content. Never write user
-  config files from the extension.
+- **No secrets in code or logs.** `apiKey` comes from env/config, or read-only from pi's
+  `auth.json` (set via `/login`), defaulting to a dummy local value. Never log the key,
+  full request payloads, or prompt content. Never write user config files from the extension
+  — the single carve-out is `src/setup.ts:writeSettingsUrl`, which only merges `url` into
+  the `"llama-swap"` section of `settings.json` from the user-initiated setup popup
+  (timestamped backup + atomic rename, refuses malformed files). Never write `auth.json`:
+  extensions have no credential API, and direct writes race pi's file lock.
 - **No shelling out, no `eval`, no dynamic code execution.** Extensions run with the user's full
   OS permissions. Node built-ins + global `fetch` only.
 - **No background work in the factory.** Do not start timers, watchers, or sockets in the
@@ -269,7 +283,11 @@ bare. The extension may offer to load it — but only with explicit user consent
 
 - **Detection:** `refreshModels` records the set of IDs from the last successful
   refresh in the `registerProviders` closure. New IDs appearing in a *later* refresh
-  are "new"; the first-ever refresh is a baseline and never prompts. Prompt at most
+  are "new"; the first-ever refresh is a baseline for change detection and never
+  notifies about changes. Bare models (no usable context or effort metadata) are
+  queued for the `session_start` load offer on *every* successful refresh,
+  including the first — after a llama-swap restart the IDs are unchanged but the
+  detection cache is gone, so enriched models are bare again. Prompt at most
   once per model ID per extension instance (pi recreates the instance on session
   replacement), whether or not the user says yes.
 - **Prompting happens only in `session_start` / command handlers** (they have
@@ -313,22 +331,37 @@ bare. The extension may offer to load it — but only with explicit user consent
   `load.ts` is network-only with injectable `fetch` and unit tests in
   `test/load.test.ts` (assert the exact request shapes, abort handling, and
   reasoned failure results).
-- **Same ID, changed efforts — no load prompt, just notify.** `refreshModels` also
-  diffs each known model's effort signature (sorted effort words + `contextWindow`)
-  against the previous successful refresh. A change means the user likely edited
-  llama-swap's `config.yaml`: hand-pinned `capabilities.reasoning_efforts` win over
-  autodetection, so the new set appears on the next refresh without any load —
-  notify (old → new) and apply it. Never auto-reload a known model: a cached
+- **Same ID, changed efforts — approval-gated hold at startup, notify later.**
+  The first successful refresh seeds its diffing baseline from the persisted
+  cache snapshot, so changes since the last pi session are detected. A
+  signature change (sorted effort words + `contextWindow`) for a model
+  enriched in both snapshots holds live discovery: `holdLive` serves the
+  cached catalog until the user approves in the `session_start` confirm
+  (or runs `/llama-swap-refresh` / an enrichment load, which count as
+  explicit approval). Signature diffs on later refreshes in a process still
+  notify (old → new) and apply. Never auto-reload a known model: a cached
   autodetection only refreshes on the next natural load, and reloading could
-  disturb a busy model. The load prompt is strictly for previously unseen IDs.
-- **No extension-side model cache; session state is bookkeeping only.** Every
-  `refreshModels` fetches `GET /v1/models` live — the extension never caches the
-  catalog. The only state held across refreshes (in the `registerProviders`
-  closure) is the previous ID set, previous effort signatures, and prompted
-  IDs, solely to detect new/changed models. Prompted IDs are not explicitly
-  cleared by `session_start`; pi recreates the extension instance on session
-  replacement, which gives the next session a fresh set. The staleness that
-  remains lives in *llama-swap's* last-known detection cache,
+  disturb a busy model. A live bare entry is "unknown", not "changed" — no
+  signature diff fires for it.
+- **Persistent last-good cache; session state is bookkeeping only.** With
+  `persistCache` on (default), `src/cache.ts` stores the last successful
+  discovery (raw entries + timestamp, keyed by baseUrl) in
+  `{agentDir}/pi-better-llama-swap-cache.json`, atomically, after every
+  successful discovery. The `allowNetwork: false` phase and the factory
+  fallback restore it when no in-memory catalog exists, so `/model` survives
+  a llama-swap outage across pi restarts; the warning names the cache age.
+  Startup diffs against the snapshot drive four cases: (1) metadata
+  mismatch → approval hold above; (2) same ID set, every previously-enriched
+  model bare → one restart notice, no prompt; (3) new bare IDs → load prompt
+  once ever (skipping records a persistent `askedIds` flag in the state
+  file; load failures do not); (4) dropped IDs are pruned from the cache on
+  the next successful refresh. The only other state held across refreshes
+  (in the `registerProviders` closure) is the previous ID set, effort
+  signatures, enriched IDs, and prompted IDs, solely to detect
+  new/changed models. Prompted IDs are not explicitly cleared by
+  `session_start`; pi recreates the extension instance on session
+  replacement, which gives the next session a fresh set. The staleness
+  that remains lives in *llama-swap's* last-known detection cache,
   which re-probes on every process ready — so the only way to refresh a stale
   entry is a reload cycle. That is exposed only as the explicit
   `/llama-swap-reprobe <modelId>` command: `unloadModel()` → `loadModel()` →
@@ -336,6 +369,14 @@ bare. The extension may offer to load it — but only with explicit user consent
   a failed load unless the caller aborted; then notify the new efforts. Never
   re-probe automatically or in bulk: loading every model on startup would
   defeat lazy loading and could disturb a busy model.
+- **First-start setup popup.** When no baseUrl is explicitly configured
+  (no `LLAMA_SWAP_URL`, no `settings.url`, no `instances` — the localhost
+  default does not count) and the user has not dismissed it, `session_start`
+  asks for the base URL via `ctx.ui.input` and writes it into
+  `settings.json` via the guarded `writeSettingsUrl` (see the config-write
+  carve-out above), then re-registers from a fresh `loadConfig()`.
+  `/llama-swap-setup` re-runs it on demand. The apiKey is never asked for:
+  the popup hints at `/login llama-swap` instead.
 
 ## Pi API decisions (verified against pi 1.10.0 docs/dist; re-verify on pi upgrades)
 
@@ -357,29 +398,36 @@ here and in `docs/` in the same commit.
 - **`RefreshModelsContext`:** `signal` is always present; pi-ai always runs a refresh phase
   with `allowNetwork: false` first (restore cached state) and publishes whatever is returned —
   so return the last successful discovery (`state.models`) in that phase, never `[]`, or the
-  factory's initial static models get wiped. The following `allowNetwork: true` phase does live
+  factory's initial static models get wiped. On a fresh process with no in-memory catalog,
+  restore the persisted sidecar cache first. The following `allowNetwork: true` phase does live
   discovery — but on failure it serves `state.models` too, so a transient outage doesn't
   empty `/model` (the error is still recorded for the warning). Never call
-  `context.publish` (no persistence). `force`/`stored`/`credential` are
-  irrelevant for a live catalog.
+  `context.publish` (persistence is the sidecar cache, not pi's store).
+  `force`/`stored`/`credential` are irrelevant for a live catalog.
 - **Config file schema** (`"llama-swap"` key in `settings.json`): flat legacy fields
-  `url`, `provider`, `apiKey`, `contextWindow`, `maxTokens`, `exclude`, plus optional
+  `url`, `provider`, `apiKey`, `contextWindow`, `maxTokens`, `exclude`,
+  `promptLoad`, `persistCache`, plus optional
   `instances: [{ url, provider, apiKey? }]`. If `instances` is present it defines the
-  structure and env vars do not apply; otherwise env vars overlay the flat fields. Env vars
-  `LLAMA_SWAP_TIMEOUT_MS`, `LLAMA_SWAP_LOAD_TIMEOUT_MS`, and
-  `LLAMA_SWAP_VERBOSE` exist; there is no `LLAMA_SWAP_INSTANCES`.
+  structure and env vars do not apply (except `persistCache` reads the file only);
+  otherwise env vars overlay the flat fields. Env vars `LLAMA_SWAP_TIMEOUT_MS`,
+  `LLAMA_SWAP_LOAD_TIMEOUT_MS`, `LLAMA_SWAP_VERBOSE`, `LLAMA_SWAP_PERSIST_CACHE`,
+  and `LLAMA_SWAP_MAX_PARALLEL_LOADS` exist; there is no `LLAMA_SWAP_INSTANCES`.
 - **Agent dir without pi imports:** `process.env.PI_CODING_AGENT_DIR` (expand a leading
   `~`) ?? `~/.pi/agent`. (`--agent-dir` sets the same env var at startup.) Read it at
   `loadConfig()` call time, not at module load.
-- **`apiKey` is a literal dummy** from config/env (default `llama-server`); no `$VAR`
-  interpolation handling. Never logged.
+- **`apiKey` precedence:** env `LLAMA_SWAP_API_KEY` > `settings.apiKey` >
+  read-only literal entry from pi's `auth.json` for the provider (set via
+  `/login`; `$VAR`/`!command` references are pi's to resolve and are ignored
+  here) > dummy default `llama-server`. Never logged; never written by the
+  extension.
 - **`maxTokens` is the fixed fallback** (32768); do not derive it from context window.
 - **`/llama-swap-refresh`:** re-registering does *not* re-run `refreshModels` (refresh is
   driven by `ModelRuntime.refresh()`). So the command runs discovery itself and re-registers
   with a static `models` list (which takes effect immediately); on failure it notifies and
   leaves the previous registration untouched. `refreshModels` records its last outcome in a
   closure handle returned by `registerProviders`. `session_start` may also run discovery and
-  prompt for pending new IDs; the first-ever refresh is a baseline and never prompts. Notify
+  prompt for pending offers (new IDs and bare models, including on the first refresh);
+  the first-ever refresh is a baseline for change notifications only. Notify
   at most once per 60s per instance, and only on a state change (success→failure or
   nonzero→zero).
 - **`modelOverrides` are scoped to the provider's own `models.json` section** (applied by

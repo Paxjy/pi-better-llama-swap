@@ -40,6 +40,9 @@ a row is covered on inference.
 | A15 | `instances` + `loadTimeoutMs`/`maxParallelLoads` from file only | Unit | File values used; env ignored | ✅ | `test/config.test.ts` |
 | A16 | Live pi with multi-instance config | Live | Both providers register independently | ❌ | Isolated harness only supports one instance today; add second stub or live config |
 | A17 | Live pi with `PI_CODING_AGENT_DIR` | Live | Settings read from custom dir | ⚠️ | Unit only; `isolated-pi.sh` uses `--agent-dir` instead |
+| A18 | `persistCache` precedence | Unit | Env > file > default `true`; invalid env warns; file-only under `instances` | ✅ | `test/config.test.ts` |
+| A19 | `apiKey` from `auth.json` | Unit | Read-only literal fallback; `$VAR` / `!command` ignored; corrupt/oauth entries ignored; env/settings win; instances fall back by provider ID | ✅ | `test/config.test.ts` |
+| A20 | `explicitlyConfigured` / `hasInstances` | Unit | Env URL, `settings.url`, or `instances` count; localhost default does not | ✅ | `test/config.test.ts` |
 
 ## B. Discovery (`GET /v1/models`)
 
@@ -130,13 +133,13 @@ a row is covered on inference.
 | F1 | Initial discovery registers with `/v1` baseUrl | Unit | 5 fixture models, `openai-completions`, `authHeader` | ✅ | `test/register.test.ts` |
 | F2 | Offline phase (`allowNetwork: false`) | Unit | Serves last good catalog, never `[]` | ✅ | `test/register.test.ts` |
 | F2b | Network phase fails after a success | Unit | Serves last good catalog (does not wipe `/model`), records `lastError`; command path still reports the error | ✅ | `test/register.test.ts` |
-| F3 | New IDs detected | Unit | `pendingNewIds` recorded after baseline | ✅ | `test/register.test.ts`; isolated: `/__add-bare` then refresh discovers the new model |
+| F3 | New IDs detected | Unit | `pendingOfferIds` recorded after baseline | ✅ | `test/register.test.ts`; isolated: `/__add-bare` then refresh discovers the new model |
 | F4 | Effort/context signature change | Unit | `pendingChanges` with old → new | ✅ | `test/register.test.ts` |
 | F5 | Discovery failure | Unit | `[]` returned, `lastError` recorded | ✅ | `test/register.test.ts` |
 | F6 | `refreshAll` re-registers | Unit | Fresh models registered | ✅ | `test/register.test.ts` |
 | F7 | Unknown provider | Unit | Error outcome, no throw | ✅ | `test/register.test.ts` |
 | F8 | Server down at startup | Unit | Empty provider registered, no throw | ✅ | `test/register.test.ts` |
-| F9 | First refresh is baseline | Unit | No new-ID prompt, no change notifications | ✅ | `test/register.test.ts` (implicit) |
+| F9 | First refresh is baseline | Unit | No change notifications; bare models queued for the `session_start` offer | ✅ | `test/register.test.ts` (explicit); isolated: fresh `ui` start prompts for the stub's bare models and Load all enriches them |
 | F10 | Prompted once per model per instance | Live | No re-prompt within one session | ⚠️ | `promptedIds` logic only in `extensions/index.ts` (no UI test); live gap |
 | F11 | `session_start` refresh + notifications | Live | Refresh, drain changes, prompt new IDs | ⚠️ | Partially verified via `/llama-swap-context`; new-ID prompt not live-tested |
 | F12 | Multi-instance state independence | Unit | One down instance doesn't affect the other | ✅ | `test/register.test.ts`: 503 on one instance, healthy instance registers and re-registers |
@@ -155,6 +158,22 @@ a row is covered on inference.
 | G9 | `/llama-swap-context <unknown>` | Isolated | Error, nothing loaded | ✅ | Verified: `unknown model "Nope-1B"` |
 | G10 | Commands without args / non-UI context | Isolated | Usage error / UI warning, no throw | ⚠️ | No-arg usage errors verified isolated; headless/non-UI path not exercised |
 | G11 | `session_shutdown` cleanup | — | No resources held (no timers/watchers) | ✅ | By construction: factory starts nothing; nothing to clean up |
+| G12 | `/llama-swap-setup` | Isolated | Popup → save writes `url` into `settings.json` (backup, other keys preserved) and re-registers; skip records dismissal | ✅ | Verified isolated: removed `url` → input dialog → saved stub URL, `.bak` created, other keys intact |
+
+## I. Persistent cache & setup
+
+| ID | Scenario / error | Layer | Expected behavior | Status | How to run |
+|---|---|---|---|---|---|
+| I1 | Cache write on successful discovery | Unit | Snapshot written keyed by `baseUrl` | ✅ | `test/cache.test.ts`, `test/register.test.ts` |
+| I2 | `persistCache: false` | Unit | No cache file written or read | ✅ | `test/register.test.ts` |
+| I3 | Cache restore when server is down | Unit + Isolated | `/model` served from snapshot; warning names cache age | ✅ | `test/register.test.ts`; isolated: stub killed → `--list-models` showed cached catalog |
+| I4 | Corrupt / wrong-version / malformed cache | Unit | Treated as no cache, no throw | ✅ | `test/cache.test.ts` |
+| I5 | Metadata mismatch hold | Unit + Isolated | Cached metadata served until approval; `forceLive` (`/llama-swap-refresh`, enrichment load) applies live | ✅ | `test/register.test.ts`; isolated: seeded stale cache → confirm → No kept cached, refresh applied live |
+| I6 | Restart detection (all previously-enriched bare, same ID set) | Unit | One `pendingRestartNotice`, no load queue | ✅ | `test/register.test.ts`; isolated notice not yet verified |
+| I7 | First refresh with snapshot queues only new bare IDs | Unit | Previously-seen bare IDs do not re-prompt | ✅ | `test/register.test.ts` |
+| I8 | Dropped ID pruned | Unit | Removed from cache snapshot and `askedIds` on next success | ✅ | `test/register.test.ts` |
+| I9 | `askedIds` once-ever on skip | Unit + Isolated | Skipped IDs recorded persistently; load failure does not set the flag | ✅ | `test/setup.test.ts`; isolated once-ever flow not yet verified |
+| I10 | Setup state / `writeSettingsUrl` guards | Unit | Malformed `settings.json` refused; only `url` merged; backup + atomic rename; no temp leftovers | ✅ | `test/setup.test.ts` |
 
 ## H. Upstream / live-only quirks
 
@@ -178,3 +197,5 @@ a row is covered on inference.
 3. Live gaps (A16, A17, H1–H4) — real llama-swap only; back up
    `~/.pi/agent/settings.json` and `models.json` first, and prefer a
    spare port/config over the production server.
+4. Cache/setup isolated gaps — I6 restart notice, I9 once-ever flow,
+   and I3/I5 live re-verification on the real host (acceptance #15–#20).

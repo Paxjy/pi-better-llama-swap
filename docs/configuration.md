@@ -3,7 +3,11 @@
 The extension is configured from a `"llama-swap"` section in pi's
 `settings.json` plus environment variables. Precedence is
 **environment variable > config file > built-in default**. The extension
-never writes your config files.
+never writes your config files, with one narrow exception: the
+first-start setup popup (see below) merges `url` into the
+`"llama-swap"` section of `settings.json` after you explicitly save it
+in the dialog — with a timestamped backup and an atomic rename. It
+never asks for or writes an apiKey.
 
 The agent directory defaults to `~/.pi/agent`; set
 `PI_CODING_AGENT_DIR` (or `--agent-dir`) to relocate it. The setting is
@@ -21,6 +25,7 @@ read at startup, not cached.
     "maxTokens": 32768,
     "exclude": "embedding|tts|...",
     "promptLoad": true,
+    "persistCache": true,
     "timeoutMs": 10000,
     "loadTimeoutMs": 300000,
     "maxParallelLoads": 1,
@@ -52,10 +57,13 @@ duplicates are rejected without sinking the other instances.
 ```
 
 Per-instance fields: `url` (required), `provider` (default
-`llama-swap`), `apiKey` (default `llama-server`). Global file settings
-(`contextWindow`, `maxTokens`, `exclude`, `promptLoad`, `timeoutMs`,
-`loadTimeoutMs`, `maxParallelLoads`, `verbose`) still apply; environment
-variables do not overlay them.
+`llama-swap`), `apiKey` (default `llama-server`, falling back to a
+read-only `auth.json` entry for that provider ID when omitted). Global
+file settings (`contextWindow`, `maxTokens`, `exclude`, `promptLoad`,
+`persistCache`, `timeoutMs`, `loadTimeoutMs`, `maxParallelLoads`,
+`verbose`) still apply; environment variables do not overlay them —
+including `LLAMA_SWAP_PERSIST_CACHE`, which reads the file only in
+this mode.
 
 ## Settings reference
 
@@ -78,6 +86,7 @@ then default) — the extension never guesses.
 | Max parallel enrichment loads | `maxParallelLoads` | `LLAMA_SWAP_MAX_PARALLEL_LOADS` | `1` |
 | Verbose debug logging | `verbose` | `LLAMA_SWAP_VERBOSE=1` | `false` |
 | Ask before loading new models | `promptLoad` | `LLAMA_SWAP_PROMPT_LOAD=0` | `true` |
+| Persist last-good catalog between pi starts | `persistCache` | `LLAMA_SWAP_PERSIST_CACHE=0` | `true` |
 
 Timeout values (`timeoutMs` / `fetchTimeoutMs`, `loadTimeoutMs`, and their
 environment variables) must be positive integers no greater than
@@ -87,8 +96,22 @@ module default when given an invalid timeout.
 
 Notes:
 
-- `apiKey` is a literal value (default `llama-server`); no `$VAR`
-  interpolation is performed. It is never logged.
+- `apiKey` precedence: `LLAMA_SWAP_API_KEY` > `settings.apiKey` >
+  read-only literal entry from pi's `auth.json` for the provider >
+  dummy default `llama-server`. The `auth.json` read is defensive and
+  literal-only: `$VAR` / `${VAR}` / `!command` reference values are
+  pi's to resolve for chat traffic and are ignored by the extension's
+  load/unload requests. It is never logged, and the extension never
+  writes it — set a real key with `/login <provider>` instead.
+- `persistCache` writes the last successful discovery to
+  `{agentDir}/pi-better-llama-swap-cache.json` (keyed by `baseUrl`)
+  and a small state file (`pi-better-llama-swap-state.json`) holding
+  the setup-dismissal flag and already-asked load prompts. On a fresh
+  pi start with no in-memory catalog, `/model` is populated from the
+  cache and the first live refresh diffs against it (see
+  [how-it-works.md](how-it-works.md#persistent-last-good-cache)). Set
+  it to `false` (or `LLAMA_SWAP_PERSIST_CACHE=0`) for the old
+  in-memory-only behavior. Neither file contains secrets.
 - `contextWindow` is only a fallback — a model that reports
   `context_length` / `context_window` / `meta.llamaswap.n_ctx` always
   uses the server's value. `maxTokens` is a fixed fallback.
@@ -114,6 +137,25 @@ Notes:
   of two or more; the configured value is the default there and is used
   when the dialog is dismissed. With an `instances` config, set the file
   key `maxParallelLoads`; environment variables are ignored in that mode.
+
+## First-start setup
+
+When no base URL is configured anywhere — no `LLAMA_SWAP_URL`, no
+`settings.url`, no `instances` (the built-in `localhost:8080` default
+does not count) — the first `session_start` shows one input asking for
+the base URL. Saving writes `url` into the `"llama-swap"` section of
+`settings.json` (timestamped backup first, atomic rename, all other
+keys preserved) and re-registers providers from the fresh config.
+Skipping or dismissing records a dismissal so the popup does not
+reappear at later starts. `/llama-swap-setup` re-runs the popup on
+demand; it is skipped entirely when an `instances` list is configured.
+
+The apiKey is never part of this flow. Local llama-swap instances
+ignore authentication, so a dummy key works; if your instance does
+require one, run `/login <provider>` (e.g. `/login llama-swap`) and
+the extension picks the key up read-only from `auth.json` — see the
+`apiKey` note above. The popup hints at this when no key is
+resolvable anywhere.
 
 ## Overriding one model
 

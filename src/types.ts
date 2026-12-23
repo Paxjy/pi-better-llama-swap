@@ -96,4 +96,19 @@ export interface ResolvedConfig {
   verbose: boolean;
   /** Ask (via ctx.ui.confirm) before loading newly detected models. Default true. */
   promptLoad: boolean;
+  /** Persist the last successful discovery in a sidecar cache file so
+   * `/model` survives a llama-swap outage and startup diffs can run.
+   * Default true. When false, no cache or state file is ever touched. */
+  persistCache: boolean;
+  /** Path of the persistent last-good catalog cache file. */
+  cacheFile: string;
+  /** Path of the extension-owned setup/asked-ids state file. */
+  stateFile: string;
+  /** True when the baseUrl came from an explicit source (env, settings,
+   * or an instances list) rather than the built-in localhost default.
+   * Drives the first-start setup popup. */
+  explicitlyConfigured: boolean;
+  /** True when a structured `instances` list was present in settings.json.
+   * The setup popup never applies to instances configs. */
+  hasInstances: boolean;
 }
