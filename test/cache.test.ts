@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { loadCacheSnapshot, saveCacheSnapshot } from "../src/cache.ts";
+import { loadCacheSnapshot, mergeBareEntriesWithSnapshot, saveCacheSnapshot } from "../src/cache.ts";
 import type { LlamaSwapModelEntry } from "../src/types.ts";
 
 function tmpCacheFile(): string {
@@ -109,6 +109,40 @@ test("save recovers from a corrupt existing file and returns false on unwritable
   const blocker = join(dir, "blocker");
   writeFileSync(blocker, "x", "utf8");
   assert.equal(saveCacheSnapshot(join(blocker, "cache.json"), "http://x", [], 1), false);
+});
+
+test("mergeBareEntriesWithSnapshot keeps cached enrichment only for bare live entries", () => {
+  const snapshot = {
+    discoveredAt: 1,
+    entries: [
+      entry("Cached", { context_length: 65_536, reasoning: { supported_efforts: ["low"] } }),
+      entry("Cached-Bare"),
+    ],
+  };
+  const live = [
+    entry("Cached"),
+    entry("Live", { context_length: 32_768, reasoning: { supported_efforts: ["high"] } }),
+    entry("Cached-Bare"),
+    entry("New-Bare"),
+  ];
+  const merged = mergeBareEntriesWithSnapshot(live, snapshot);
+  assert.equal(merged.find((entry) => entry.id === "Cached")?.context_length, 65_536);
+  assert.equal(merged.find((entry) => entry.id === "Live")?.context_length, 32_768);
+  assert.equal(merged.find((entry) => entry.id === "Cached-Bare")?.context_length, undefined);
+  assert.equal(merged.find((entry) => entry.id === "New-Bare")?.context_length, undefined);
+});
+
+test("mergeBareEntriesWithSnapshot preserves first-occurrence duplicate handling", () => {
+  const snapshot = {
+    discoveredAt: 1,
+    entries: [entry("Duplicate", { context_length: 65_536 })],
+  };
+  const merged = mergeBareEntriesWithSnapshot(
+    [entry("Duplicate"), entry("Duplicate", { context_length: 32_768 })],
+    snapshot,
+  );
+  assert.equal(merged[0].context_length, 65_536);
+  assert.equal(merged[1].context_length, 32_768);
 });
 
 test("no temp files are left behind after a successful save", () => {

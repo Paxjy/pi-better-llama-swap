@@ -1,8 +1,9 @@
 /**
  * Persistent last-good catalog cache.
  *
- * Pi-free: stores the raw validated `GET /v1/models` entries from the last
- * successful discovery, per instance baseUrl, in an extension-owned JSON
+ * Pi-free: stores the last-good raw catalog (live entries plus retained
+ * enriched entries for bare responses), per instance baseUrl, in an
+ * extension-owned JSON
  * file in the agent dir. Restoring re-maps entries through `toPiModels`
  * (see `src/register.ts`), so `exclude` and fallback changes still apply.
  * No secrets are stored: raw entries never carry an apiKey.
@@ -19,6 +20,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { parseModelEntry } from "./discover.ts";
+import { isEnrichedEntry } from "./models.ts";
 import type { LlamaSwapModelEntry } from "./types.ts";
 
 export const CACHE_VERSION = 1;
@@ -27,7 +29,7 @@ export const CACHE_VERSION = 1;
 export interface CacheSnapshot {
   /** Unix timestamp (ms) of the discovery that produced `entries`. */
   discoveredAt: number;
-  /** Raw validated entries, exactly as reported by the server. */
+  /** Raw validated last-good catalog entries. */
   entries: LlamaSwapModelEntry[];
 }
 
@@ -52,6 +54,31 @@ function validateSnapshot(raw: unknown): CacheSnapshot | null {
     .map((entry) => parseModelEntry(entry))
     .filter((entry): entry is LlamaSwapModelEntry => entry !== null);
   return { discoveredAt: raw.discoveredAt, entries };
+}
+
+/**
+ * Keep the last known enriched entry when a live entry for the same ID is
+ * bare. Live enriched entries always win; new bare entries remain bare so
+ * their normal fallbacks and load offers still apply. Duplicate IDs retain
+ * the existing first-occurrence behavior used by `toPiModels`.
+ */
+export function mergeBareEntriesWithSnapshot(
+  entries: readonly LlamaSwapModelEntry[],
+  snapshot: CacheSnapshot | null,
+): LlamaSwapModelEntry[] {
+  if (!snapshot) return [...entries];
+  const cachedById = new Map<string, LlamaSwapModelEntry>();
+  for (const entry of snapshot.entries) {
+    if (!cachedById.has(entry.id)) cachedById.set(entry.id, entry);
+  }
+  const seen = new Set<string>();
+  return entries.map((entry) => {
+    if (seen.has(entry.id)) return entry;
+    seen.add(entry.id);
+    if (isEnrichedEntry(entry)) return entry;
+    const cached = cachedById.get(entry.id);
+    return cached && isEnrichedEntry(cached) ? cached : entry;
+  });
 }
 
 function readCacheFile(cacheFile: string): CacheFileData | null {

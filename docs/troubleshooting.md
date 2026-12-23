@@ -23,11 +23,13 @@ the `url` config if you run llama-swap somewhere other than
 
 ### A model shows the fallback context (128k) and no thinking levels
 
-It has never been loaded, so llama-swap has no metadata for it yet —
-discovery is a read-only `GET` and never loads models. Run
-`/llama-swap-context <modelId>` (it asks before loading once), or select
-the model and send a prompt: the first load enriches it permanently, and
-a refresh then shows the real context and efforts.
+With no last-good enriched entry, it has never been loaded, so
+llama-swap has no metadata for it yet — discovery is a read-only `GET` and
+never loads models. A bare live response retains the cached enriched entry
+for the same ID when one exists. Run `/llama-swap-context <modelId>` (it
+asks before loading once), or select the model and send a prompt: the first
+load enriches it permanently, and a refresh then shows the real context and
+efforts.
 
 ### `/thinking` offers fewer levels than expected
 
@@ -102,8 +104,9 @@ sessions are replaced).
 
 **When do efforts and context appear?**
 On the model's first load: llama-swap probes the upstream and caches
-the answer. Until then the model shows fallback values (128k context,
-no thinking). Answering the load prompt, running
+the answer. Until then a model without a last-good enriched entry shows
+fallback values (128k context, no thinking); a bare live response reuses
+cached enriched values when available. Answering the load prompt, running
 `/llama-swap-context`, or simply using the model all trigger that first
 load.
 

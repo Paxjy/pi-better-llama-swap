@@ -25,15 +25,18 @@ no runtime dependencies.
 ## How discovery works (first load matters)
 
 On startup, on every pi model refresh, and on `/llama-swap-refresh`, the
-extension fetches `GET {baseUrl}/v1/models` live — nothing is persisted. The
-catalog is never cached on disk, and discovery never loads sleeping models.
+extension fetches `GET {baseUrl}/v1/models` live. Discovery never loads
+sleeping models. The last-good catalog is persisted to an extension-owned
+sidecar cache (unless `persistCache` is disabled) so it survives outages and
+pi restarts.
 
 llama-swap only learns a model's context and reasoning efforts the **first
 time it loads it** — it probes the upstream (`llama-server` via `/props`) and
-caches the answer. Until then, `/v1/models` reports just the model ID, so the
-extension falls back to defaults (`reasoning: false`, configured context
-fallback) for that model. Once loaded once, the metadata is reported even
-while the model is unloaded.
+caches the answer. Until then, `/v1/models` reports just the model ID. If no
+last-good enriched entry exists, the extension falls back to defaults
+(`reasoning: false`, configured context fallback) for that model; a bare live
+entry reuses the last-good enriched entry for the same ID when available.
+Once loaded once, the metadata is reported even while the model is unloaded.
 
 When the extension detects a brand-new model, it asks once per extension
 instance (pi recreates the instance on session replacement) whether to load
@@ -75,7 +78,10 @@ Key points:
   `GET /v1/models`; each success is snapshotted to a sidecar cache file
   (opt out with `persistCache: false`) so `/model` survives a llama-swap
   outage across pi restarts and new sessions diff against the previous
-  session's metadata.
+  session's metadata. A live enriched entry wins. If a live entry for an
+  existing ID is bare, the last enriched entry for that ID is retained
+  instead of replacing its context/thinking metadata with fallbacks; new
+  bare IDs still use the configured fallbacks.
 - **Discovery never loads models.** The only POSTs are the consent-gated
   enrichment load and the unload that follows it.
 - **One provider per instance.** Re-registering replaces the provider with the
@@ -88,8 +94,9 @@ Key points:
 
 Each model's `contextWindow` is taken from the server, in order:
 `context_length` → `context_window` → `meta.llamaswap.n_ctx` → the configured
-fallback (default `128000`). `/llama-swap-context <modelId>` shows a model's
-context; for a model with no reported context it asks first, then loads,
+fallback (default `128000`). A bare live entry reuses the last-good enriched
+entry for the same ID when one exists. `/llama-swap-context <modelId>` shows
+a model's context; for a model with no reported context it asks first, then loads,
 discovers, and unloads so the real size is set in pi.
 
 ## Effort mapping
@@ -104,8 +111,9 @@ Efforts come from the server, in priority order:
 - Unsupported `off` / `minimal` / `low` / `medium` / `high` levels are set to
   `null` in `thinkingLevelMap`, so pi hides them.
 - `xhigh` / `max` are opt-in: included only when the server reports them.
-- Models reporting no effort data get `reasoning: false` and no
-  `thinkingLevelMap` — override them per model if needed (below).
+- A model with no effort data in either its live or last-good entry gets
+  `reasoning: false` and no `thinkingLevelMap` — override them per model if
+  needed (below).
 - `off` is never mapped to a guessed disabling value; it stays hidden until
   the disabling value is verified live against the upstream.
 
@@ -184,7 +192,9 @@ without a trailing slash (trailing slashes are stripped).
 last known catalog when llama-swap is unreachable at startup, and the
 first refresh of a new session diffs against the previous session's
 metadata (changed metadata asks before switching; new bare models prompt
-once ever; dropped models are pruned).
+once ever; dropped models are pruned). When a live entry is bare, the last
+enriched entry for the same ID is retained for registration and cache
+persistence, rather than being overwritten with fallback values.
 
 ## Commands
 
@@ -275,8 +285,10 @@ non-autodetect upstreams like Strata):
   restarting it. With `LLAMA_SWAP_VERBOSE=1` the extension logs discovery
   failures to stderr. A down server never blocks pi — the provider just stays
   empty until the next refresh.
-- **A model shows the fallback context (128k) and no thinking levels.** It has
-  never been loaded, so llama-swap has no metadata for it yet. Run
+- **A model shows the fallback context (128k) and no thinking levels.** With
+  no last-good enriched entry, this means it has never been loaded, so
+  llama-swap has no metadata for it yet. A bare live response retains any
+  cached enriched metadata for the same ID. Run
   `/llama-swap-context <modelId>` (it asks before loading once), or select
   the model and send a prompt — the first load enriches it permanently.
 - **`/thinking` offers fewer levels than expected.** That is the server

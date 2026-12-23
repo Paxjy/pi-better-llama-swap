@@ -78,8 +78,8 @@ export function restartNotice(provider: string): OutcomeNotice {
   return {
     message:
       `${provider}: models report no context/efforts — llama-swap likely restarted ` +
-      `and lost its detection cache. Use /llama-swap-load to re-discover, ` +
-      `or just use a model (its metadata appears on first load).`,
+      `and lost its detection cache. Last known context/efforts are kept; use ` +
+      `/llama-swap-load to re-discover, or just use a model (its metadata appears on first load).`,
     type: "warning",
   };
 }

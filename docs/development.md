@@ -131,8 +131,10 @@ inference. Status as of the 0.1.0 verification (2026-12-21, pi 1.10.0):
     pi still lists the cached models, with the warning naming the cache
     age. ✅ Verified isolated (stub killed → `--list-models` served
     cached context/thinking). `persistCache: false` writes no file.
-    ⚠️ Unit-tested (`cache.test.ts`, register restore); live
-    server-down restart not yet re-verified on the real host.
+    ✅ A bare live response retains cached enriched context/thinking for
+    the same ID and does not persist fallback values over them
+    (`cache.test.ts`, `register.test.ts`). ⚠️ Live server-down restart
+    not yet re-verified on the real host.
 16. Metadata mismatch against the cache (same ID, changed efforts or
     context) holds the cached catalog at `session_start` until the user
     approves the switch (confirm yes applies live; no keeps cached
@@ -140,9 +142,14 @@ inference. Status as of the 0.1.0 verification (2026-12-21, pi 1.10.0):
     approval. ✅ Verified isolated (hand-seeded stale cache → confirm →
     No kept cached, `/llama-swap-refresh` applied live).
 17. Llama-swap restart case: same ID set, every previously-enriched
-    model bare → one restart notice, no load prompt. ✅ Verified
-    isolated (`__set-all-bare` + pi restart against a cached
-    enriched snapshot); ⚠️ live llama-swap restart not yet verified.
+    model bare → one restart notice, no load prompt, and cached context/
+    thinking retained. ✅ Verified isolated (`__set-all-bare` + pi restart
+    against a cached enriched snapshot) for the notice/no-prompt behavior;
+    ✅ additional isolated regression with a seeded enriched snapshot and
+    all-bare live response showed cached contexts/thinking in
+    `pi --list-models`, preserved them in the cache, and made no chat
+    POSTs; ✅ unit-tested in `register.test.ts`; ⚠️ live llama-swap
+    restart not yet verified.
 18. New bare ID after a cached start prompts once ever: skipping
     records a persistent `askedIds` flag and later starts do not
     re-prompt; load failure does not set the flag. ✅ Unit-tested;

@@ -490,12 +490,22 @@ test("all previously-enriched models bare again is a restart notice, not a promp
   saveCacheSnapshot(config.cacheFile, "http://localhost:8080", [enriched("M1", 65536, ["low", "high"])], Date.now());
   const restore = stubFetch(() => jsonResponse(payload([bare("M1")])));
   try {
-    const { pi } = fakePi();
+    const { pi, registrations } = fakePi();
     const handle = await registerProviders(pi, config);
     const state = handle.getState("llama-swap");
     assert.equal(state?.pendingRestartNotice, true);
     assert.equal(state?.holdLive, false);
-    assert.equal(state?.models[0].contextWindow, 128_000); // fallback, applied live
+    assert.equal(state?.models[0].contextWindow, 65_536);
+    assert.equal(state?.models[0].thinkingLevelMap?.low, "low");
+    assert.equal(state?.models[0].thinkingLevelMap?.high, "high");
+    assert.equal(
+      (registrations[0].config.models?.[0] as { contextWindow: number }).contextWindow,
+      65_536,
+    );
+    assert.equal(
+      loadCacheSnapshot(config.cacheFile, "http://localhost:8080")?.entries[0].context_length,
+      65_536,
+    );
     assert.deepEqual([...(state?.pendingOfferIds ?? [])], []);
   } finally {
     restore();
@@ -720,6 +730,83 @@ test("restart case stays prompt-free on later in-process refreshes", async () =>
   }
 });
 
+test("mixed live and cached entries retain enrichment without hiding new bare models", async () => {
+  const config = configWithCache();
+  saveCacheSnapshot(
+    config.cacheFile,
+    "http://localhost:8080",
+    [enriched("Cached", 65_536, ["low", "high"]), enriched("Live", 32_768, ["medium"])],
+    Date.now(),
+  );
+  const restore = stubFetch(() =>
+    jsonResponse(
+      payload([
+        bare("Cached"),
+        enriched("Live", 32_768, ["medium"]),
+        bare("New-Bare"),
+      ]),
+    ),
+  );
+  try {
+    const { pi, registrations } = fakePi();
+    const handle = await registerProviders(pi, config);
+    const state = handle.getState("llama-swap");
+    assert.equal(state?.models.find((model) => model.id === "Cached")?.contextWindow, 65_536);
+    assert.equal(state?.models.find((model) => model.id === "Live")?.contextWindow, 32_768);
+    assert.equal(state?.models.find((model) => model.id === "New-Bare")?.contextWindow, 128_000);
+    assert.deepEqual([...(state?.pendingOfferIds ?? [])], ["New-Bare"]);
+    assert.equal(state?.pendingRestartNotice, false);
+    assert.equal(
+      loadCacheSnapshot(config.cacheFile, "http://localhost:8080")?.entries
+        .find((entry) => entry.id === "Cached")?.context_length,
+      65_536,
+    );
+    assert.equal(registrations[0].config.models?.length, 3);
+  } finally {
+    restore();
+  }
+});
+
+test("a later bare response retains the latest enriched metadata", async () => {
+  const config = configWithCache();
+  let livePayload = payload([enriched("M1", 32_768, ["high"])]);
+  const restore = stubFetch(() => jsonResponse(livePayload));
+  try {
+    const { pi } = fakePi();
+    const handle = await registerProviders(pi, config);
+    livePayload = payload([enriched("M1", 65_536, ["medium"])]);
+    const updated = await handle.refreshInstance(config.instances[0]);
+    assert.equal(updated.models[0].contextWindow, 65_536);
+    livePayload = payload([bare("M1")]);
+    const outcome = await handle.refreshInstance(config.instances[0]);
+    assert.equal(outcome.models[0].contextWindow, 65_536);
+    assert.equal(outcome.models[0].thinkingLevelMap?.medium, "medium");
+    assert.equal(
+      loadCacheSnapshot(config.cacheFile, "http://localhost:8080")?.entries[0].context_length,
+      65_536,
+    );
+  } finally {
+    restore();
+  }
+});
+
+test("in-memory last-good metadata survives a bare response without disk cache", async () => {
+  const config = configWithCache({ persistCache: false });
+  let livePayload = payload([enriched("M1", 32_768, ["high"])]);
+  const restore = stubFetch(() => jsonResponse(livePayload));
+  try {
+    const { pi } = fakePi();
+    const handle = await registerProviders(pi, config);
+    livePayload = payload([bare("M1")]);
+    const outcome = await handle.refreshInstance(config.instances[0]);
+    assert.equal(outcome.models[0].contextWindow, 32_768);
+    assert.equal(outcome.models[0].thinkingLevelMap?.high, "high");
+    assert.equal(loadCacheSnapshot(config.cacheFile, "http://localhost:8080"), null);
+  } finally {
+    restore();
+  }
+});
+
 test("duplicate IDs use the first occurrence for enrichment decisions", async () => {
   const config = configWithCache();
   saveCacheSnapshot(config.cacheFile, "http://localhost:8080", [enriched("M1", 65536, ["low"])], Date.now());
@@ -732,7 +819,7 @@ test("duplicate IDs use the first occurrence for enrichment decisions", async ()
     const handle = await registerProviders(pi, config);
     const state = handle.getState("llama-swap");
     assert.equal(state?.pendingRestartNotice, true);
-    assert.equal(state?.models[0].contextWindow, 128_000); // bare first occurrence wins
+    assert.equal(state?.models[0].contextWindow, 65_536); // cached entry fills the bare first occurrence
   } finally {
     restore();
   }

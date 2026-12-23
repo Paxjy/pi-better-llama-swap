@@ -33,15 +33,19 @@ session_start
 ```
 
 - **Live first, cached as fallback.** Every refresh fetches
-  `GET /v1/models`. After each successful discovery the raw entries are
-  persisted to a sidecar file (`{agentDir}/pi-better-llama-swap-cache.json`,
-  keyed by `baseUrl`) so `/model` survives a llama-swap outage across pi
-  restarts. The offline phase and the factory fallback restore that
-  snapshot when no in-memory catalog exists; it is re-mapped through the
-  same `toPiModels` mapping, so `exclude` and fallback changes still
-  apply. Set `persistCache: false` / `LLAMA_SWAP_PERSIST_CACHE=0` to opt
-  out and get the old in-memory-only behavior. See
-  [Persistent last-good cache](#persistent-last-good-cache).
+  `GET /v1/models`. After each successful discovery the last-good raw
+  catalog is persisted to a sidecar file
+  (`{agentDir}/pi-better-llama-swap-cache.json`, keyed by `baseUrl`) so
+  `/model` survives a llama-swap outage across pi restarts. A live enriched
+  entry always wins. If a live entry for an existing ID is bare, the last
+  enriched entry for that ID is retained for registration and cache
+  persistence; a new bare ID still uses the configured fallbacks. The
+  offline phase and the factory fallback restore the snapshot when no
+  in-memory catalog exists; it is re-mapped through the same `toPiModels`
+  mapping, so `exclude` and fallback changes still apply. Set
+  `persistCache: false` / `LLAMA_SWAP_PERSIST_CACHE=0` to opt out of the
+  disk cache; last-good metadata is still retained in memory during the
+  process. See [Persistent last-good cache](#persistent-last-good-cache).
 - **Discovery never loads models.** llama-swap loads models lazily on chat
   requests, so a discovery POST would defeat lazy loading. The only POSTs
   are the consent-gated enrichment load and the unload that follows it.
@@ -61,22 +65,27 @@ in the first phase would wipe the factory's initial models, so the
 extension serves its last successful discovery there, and only fetches in
 the network phase. On a fresh process with no in-memory catalog, the
 offline phase restores the persisted sidecar cache instead of returning
-empty; the network phase then replaces it with live data on success (or
-leaves the restored catalog in place on failure). The extension never calls
+empty; the network phase then applies live data on success, retaining
+cached enriched entries for any bare live entries (or leaves the restored
+catalog in place on failure). The extension never calls
 `context.publish` — persistence is the sidecar cache, not pi's store.
 
 ## Persistent last-good cache
 
 With `persistCache` enabled (the default), every successful discovery
-writes a snapshot of the raw validated `/v1/models` entries plus a
-timestamp to `{agentDir}/pi-better-llama-swap-cache.json`, keyed by
-`baseUrl`, via an atomic temp-file + rename. Writes are best-effort: a
-failed write never breaks a refresh. Raw entries are stored (not pi
-`Model` objects) and re-mapped through `toPiModels` on restore, so
+writes a snapshot of the last-good raw catalog plus a timestamp to
+`{agentDir}/pi-better-llama-swap-cache.json`, keyed by `baseUrl`, via an
+atomic temp-file + rename. The catalog contains live enriched entries and,
+for a bare live entry with an enriched entry for the same ID in the last
+good snapshot, that cached entry. Thus a bare response cannot erase known
+context/effort metadata or replace it with fallback values. New bare IDs
+have no enriched cached entry and keep their normal fallbacks. Writes are
+best-effort: a failed write never breaks a refresh. Raw entries are stored
+(not pi `Model` objects) and re-mapped through `toPiModels` on restore, so
 `exclude`, context fallbacks, and `modelOverrides` all still apply.
-A successful-but-empty discovery overwrites the snapshot — live wins
-over stale. Corrupt JSON, a wrong schema version, or malformed entries
-are treated as "no cache", never a crash.
+A successful-but-empty discovery overwrites the snapshot — live wins over
+stale. Corrupt JSON, a wrong schema version, or malformed entries are
+treated as "no cache", never a crash.
 
 The snapshot does three jobs:
 
@@ -119,7 +128,8 @@ The extension never invents or aliases efforts (`high` is never mapped to
   to `null` in `thinkingLevelMap` — pi 1.10.0 hides only `null` entries;
   omitted base levels fall back to provider defaults and stay offered.
 - `xhigh` / `max` are opt-in: included only when the server reports them.
-- Models reporting no effort data get `reasoning: false` and no map.
+- A model with no effort data in either the live entry or its last-good
+  entry gets `reasoning: false` and no map.
 - `off` is never mapped to a guessed disabling value. Live probing showed
   `reasoning_effort: "none"` does not disable thinking on llama-server, so
   `off` stays hidden (`null`) unless a disabling value is verified.
@@ -129,7 +139,9 @@ The extension never invents or aliases efforts (`high` is never mapped to
 Each model's `contextWindow` is taken from the server, in order:
 
 `context_length` → `context_window` → `meta.llamaswap.n_ctx` → configured
-fallback (default `128000`).
+fallback (default `128000`). When the live entry is bare but the last-good
+snapshot has an enriched entry for the same ID, the cached context and
+thinking map are used instead of the fallback.
 
 `maxTokens` is a fixed fallback (default `32768`); the server reports no
 output limit.
@@ -258,7 +270,8 @@ snapshot at all, that first refresh is a pure baseline with no change
 notifications. Bare-model offers run on every successful refresh when
 there is no snapshot, and on new bare IDs when there is one — a live
 bare entry for a model that was enriched in the cache is "unknown",
-not "changed", and does not fire a signature diff. Bookkeeping is per
+not "changed", and does not fire a signature diff; its cached enriched
+metadata is still served. Bookkeeping is per
 extension instance: pi recreates it on session replacement; the
 persistent cache and `askedIds` are the only state that crosses
 processes.
@@ -269,8 +282,8 @@ processes.
 | New ID, already enriched | New model | Silent — appears in `/model` | Never |
 | Known ID, signature changed (enriched in both) | Metadata mismatch | Approval hold: cached metadata served until you confirm the switch on `session_start` (or `/llama-swap-refresh`) | Never |
 | Known ID, signature changed, later refresh | Effort/context change | Notify (old → new), live values applied | Never |
-| All previously-enriched IDs bare now, same ID set | Likely llama-swap restart | One restart notice; no load prompt | Never |
-| Known ID, entry bare (others still enriched) | Bare | No prompt on startup; `/llama-swap-load` offers it on demand | Only if you say yes |
+| All previously-enriched IDs bare now, same ID set | Likely llama-swap restart | One restart notice; no load prompt; cached context/efforts retained | Never |
+| Known ID, entry bare (others still enriched) | Bare | No prompt on startup; cached metadata retained; `/llama-swap-load` offers it on demand | Only if you say yes |
 | Known ID, status only | Nothing | Nothing | Never |
 | ID removed | Dropped | Silently gone from `/model` and pruned from the cache | Never |
 | Fetch failed / timed out / aborted | Error | Throttled warning; last good catalog kept (memory, then sidecar cache) | Never |
@@ -333,8 +346,9 @@ session_start → GET /v1/models → one extra bare entry:
         → GET /v1/models (now enriched) → re-register
         → POST /api/models/unload/NewModel-7B
     → pi now shows its real context and /thinking levels
-  no  → nothing happens; no re-prompt this session. The model stays in
-        /model with fallback values until its first real use enriches it
+  no  → nothing happens; no re-prompt this session. Without a cached
+        enriched entry, the model stays in /model with fallback values
+        until its first real use enriches it
 ```
 
 **2.2 New ID, already loaded.** Another client (or a llama-swap preload
@@ -521,5 +535,6 @@ dismissal so the popup does not reappear at later starts.
 | `src/enrich.ts` | Load/unload sequencing: keep-loaded decision, unload-in-finally (pi-free, injected deps) |
 | `src/efforts.ts` | Effort extraction + `thinkingLevelMap` construction (pure) |
 | `src/models.ts` | llama-swap entry → pi model mapping (pure) |
+| `src/cache.ts` | Persistent last-good catalog sidecar, bare-entry metadata merge (pi-free, atomic writes) |
 | `src/register.ts` | pi-facing: config → `pi.registerProvider` calls |
 | `extensions/index.ts` | Extension entry: factory, commands, `session_start` |

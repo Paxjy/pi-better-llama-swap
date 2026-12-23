@@ -109,12 +109,18 @@ Notes:
   the setup-dismissal flag and already-asked load prompts. On a fresh
   pi start with no in-memory catalog, `/model` is populated from the
   cache and the first live refresh diffs against it (see
-  [how-it-works.md](how-it-works.md#persistent-last-good-cache)). Set
-  it to `false` (or `LLAMA_SWAP_PERSIST_CACHE=0`) for the old
-  in-memory-only behavior. Neither file contains secrets.
+  [how-it-works.md](how-it-works.md#persistent-last-good-cache)). If a
+  live entry is bare, the last enriched entry for the same ID is retained
+  for registration and persistence instead of being replaced by fallback
+  values. Set `persistCache` to `false` (or
+  `LLAMA_SWAP_PERSIST_CACHE=0`) to disable only the disk cache; last-good
+  metadata is still retained in memory during the process. Neither file
+  contains secrets.
 - `contextWindow` is only a fallback — a model that reports
   `context_length` / `context_window` / `meta.llamaswap.n_ctx` always
-  uses the server's value. `maxTokens` is a fixed fallback.
+  uses the server's value. If the live entry is bare, a last-good enriched
+  entry for the same ID supplies the cached context/thinking values. A new
+  bare ID uses `contextWindow`; `maxTokens` is a fixed fallback.
 - `exclude` is matched case-insensitively against model IDs. The default
   covers embedding, TTS, image-diffusion, and ASR families
   (`image|diffusion|sdxl|flux|krea|lowvram|tts|embedding|embed|whisper|asr|bge|nomic|mxbai|e5|clip`).

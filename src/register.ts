@@ -4,7 +4,8 @@
  * import pi types.
  *
  * Rules:
- *  - Use `refreshModels` (live discovery) — never persist the catalog.
+ *  - Use `refreshModels` (live discovery) — persist only the last-good
+ *    catalog, never a transient live response.
  *  - Pass `context.signal` into discovery; on any failure serve the last
  *    successful discovery (or `[]` if none yet) and never throw. The
  *    `allowNetwork: false` phase serves the last successful discovery
@@ -20,7 +21,12 @@
  */
 
 import type { ExtensionAPI, ProviderConfig } from "@earendil-works/pi-coding-agent";
-import { loadCacheSnapshot, saveCacheSnapshot, type CacheSnapshot } from "./cache.ts";
+import {
+  loadCacheSnapshot,
+  mergeBareEntriesWithSnapshot,
+  saveCacheSnapshot,
+  type CacheSnapshot,
+} from "./cache.ts";
 import { discoverModelsDetailed } from "./discover.ts";
 import { isEnrichedEntry, toPiModels, type PiModelConfig } from "./models.ts";
 import { pruneAskedIds } from "./setup.ts";
@@ -87,6 +93,9 @@ export interface InstanceState extends RefreshState {
   cacheLoaded: boolean;
   /** The persisted snapshot this process seeded from, if any. */
   persistedSnapshot: CacheSnapshot | null;
+  /** Last known raw catalog, including enriched entries retained when a
+   *  later live response is bare. */
+  lastGoodSnapshot: CacheSnapshot | null;
   /** IDs enriched in the persisted snapshot. Never re-queued for a load
    *  offer: their bare-ness now is the restart/unknown case (notify-only),
    *  and later in-process refreshes must not resurrect the prompt the
@@ -215,6 +224,7 @@ export async function registerProviders(
     state.models = snapshotModels;
     state.lastModelCount = snapshotModels.length;
     state.persistedSnapshot = snapshot;
+    state.lastGoodSnapshot = snapshot;
     state.seededFromCache = true;
     state.servedFromCache = true;
     state.cacheAgeMs = Math.max(0, Date.now() - snapshot.discoveredAt);
@@ -332,8 +342,8 @@ export async function registerProviders(
       };
     }
 
-    const models = toPiModelsFor(result.entries);
-    const currentIds = new Set(models.map((model) => model.id));
+    const liveModels = toPiModelsFor(result.entries);
+    const currentIds = new Set(liveModels.map((model) => model.id));
     const bareNow = new Set(
       firstEntriesById(result.entries)
         .filter((entry) => currentIds.has(entry.id) && !isEnrichedEntry(entry))
@@ -350,7 +360,7 @@ export async function registerProviders(
     }
     const isLater = state.hasBaseline || state.seededFromCache;
     const newIds = isLater
-      ? models.filter((model) => !state.previousIds.has(model.id)).map((model) => model.id)
+      ? liveModels.filter((model) => !state.previousIds.has(model.id)).map((model) => model.id)
       : [];
     const removedIds = isLater
       ? [...state.previousIds].filter((id) => !currentIds.has(id))
@@ -361,7 +371,7 @@ export async function registerProviders(
     // detection cache); case 2 handles that separately.
     const changes: EffortChange[] = [];
     if (isLater) {
-      for (const model of models) {
+      for (const model of liveModels) {
         const oldSignature = state.previousSignatures.get(model.id);
         if (!oldSignature || !state.previousEnrichedIds.has(model.id)) continue;
         const raw = result.entries.find((entry) => entry.id === model.id);
@@ -411,6 +421,16 @@ export async function registerProviders(
       };
     }
 
+    // A bare live entry means the server has forgotten the metadata, not
+    // that the last known values should be discarded. Use the last good
+    // raw entry for registration/persistence, but keep diffing against the
+    // raw live response above so this remains "unknown", not a signature
+    // change. New bare IDs have no cached enriched entry and keep fallbacks.
+    const catalogEntries = mergeBareEntriesWithSnapshot(result.entries, state.lastGoodSnapshot);
+    const models = toPiModelsFor(catalogEntries);
+    const discoveredAt = Date.now();
+    state.lastGoodSnapshot = { discoveredAt, entries: catalogEntries };
+
     for (const id of [...state.pendingOfferIds]) {
       if (!currentIds.has(id)) state.pendingOfferIds.delete(id);
     }
@@ -425,7 +445,7 @@ export async function registerProviders(
       state.pendingOfferIds.add(entry.id);
     }
     state.previousIds = currentIds;
-    state.previousSignatures = new Map(models.map((model) => [model.id, signature(model)]));
+    state.previousSignatures = new Map(liveModels.map((model) => [model.id, signature(model)]));
     state.previousEnrichedIds = enrichedVisibleIds(result.entries, currentIds);
     state.hasBaseline = true;
     state.models = models;
@@ -442,7 +462,7 @@ export async function registerProviders(
       // Case 4: dropped models leave the cache (and askedIds) with the
       // live catalog; a successful-but-empty discovery writes empty.
       pruneAskedIds(config.stateFile, state.instance.baseUrl, currentIds);
-      saveCacheSnapshot(config.cacheFile, state.instance.baseUrl, result.entries, Date.now());
+      saveCacheSnapshot(config.cacheFile, state.instance.baseUrl, catalogEntries, discoveredAt);
     }
 
     if (register) {
@@ -492,6 +512,7 @@ export async function registerProviders(
       seededFromCache: false,
       cacheLoaded: false,
       persistedSnapshot: null,
+      lastGoodSnapshot: null,
       snapshotEnrichedIds: new Set(),
       holdLive: false,
       pendingMismatch: [],
