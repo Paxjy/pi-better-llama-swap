@@ -43,16 +43,26 @@ bash scripts/isolated-pi.sh ui       # interactive pi in tmux; prints attach/cle
 bash scripts/isolated-pi.sh cleanup <dir>  # tear down a `ui` environment
 ```
 
+Pass `--url <url>` to test against a real llama-swap server instead of
+the stub. The server must already be running and reachable at that URL.
+
+```bash
+bash scripts/isolated-pi.sh list --url http://192.168.1.27:8080
+bash scripts/isolated-pi.sh ui --url http://100.113.199.63:8080
+```
+
 The stub serves four models: an enriched text model, two bare models,
 and an image-capable model. A chat-completion load enriches a bare
 model (context + efforts appear, then it is unloaded again with
 metadata retained). Control endpoints on the stub port: `GET /__state`,
 `GET /__log` (recorded requests), `POST /__reset`, `POST /__add-bare
-{ "id": "..." }` (simulate a newly appearing model), and `POST
-/__set-mode { "mode": "ok" | "http500" | "malformed" | "slow" |
-"slow-load" }` (failure injection). Use `ui` to exercise the
-`session_start` prompt, `/llama-swap-load`, `/llama-swap-context`, and
-dialog dismissal against a known-good catalog, then `cleanup`.
+{ "id": "..." }` (simulate a newly appearing model), `POST
+/__set-all-bare` (simulate a llama-swap restart: every model loses its
+enrichment metadata), and `POST /__set-mode { "mode": "ok" |
+"http500" | "malformed" | "slow" | "slow-load" }` (failure injection).
+Use `ui` to exercise the `session_start` prompt, `/llama-swap-load`,
+`/llama-swap-context`, and dialog dismissal against a known-good
+catalog, then `cleanup`.
 The full scenario/error matrix (what is covered where, and what is
 still a gap) is in [test-matrix.md](test-matrix.md).
 

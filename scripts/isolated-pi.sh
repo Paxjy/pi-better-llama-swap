@@ -5,6 +5,12 @@
 #   bash scripts/isolated-pi.sh ui       # interactive: pi in tmux against a stub
 #   bash scripts/isolated-pi.sh cleanup <dir>  # tear down a `ui` environment
 #
+# Pass --url <url> to test against a real llama-swap server instead of the
+# stub. The server must already be running and reachable at that URL.
+#
+#   bash scripts/isolated-pi.sh list --url http://192.168.1.27:8080
+#   bash scripts/isolated-pi.sh ui --url http://100.113.199.63:8080
+#
 # Everything lives in a fresh mktemp -d directory: a throwaway agent dir
 # (settings.json only), a stub llama-swap (scripts/stub-llama-swap.mjs),
 # and tmux session. The real ~/.pi/agent is never read or written.
@@ -18,7 +24,7 @@ REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
 STUB="$SCRIPT_DIR/stub-llama-swap.mjs"
 
 usage() {
-  echo "usage: $0 list|ui|cleanup <dir>" >&2
+  echo "usage: $0 list|ui [--url <url>]|cleanup <dir>" >&2
   exit 2
 }
 
@@ -45,7 +51,25 @@ if [ "$1" = "cleanup" ]; then
   exit 0
 fi
 
-case "$1" in list|ui) ;; *) usage ;; esac
+MODE="$1"
+shift
+
+# Parse --url flag if present
+REAL_URL=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --url)
+      [ $# -ge 2 ] || usage
+      REAL_URL="$2"
+      shift 2
+      ;;
+    *)
+      usage
+      ;;
+  esac
+done
+
+case "$MODE" in list|ui) ;; *) usage ;; esac
 
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/pi-isolated.XXXXXX")
 AGENT_DIR="$TMP/agent"
@@ -86,11 +110,18 @@ start_stub() {
 
 PI_FLAGS=(--agent-dir "$AGENT_DIR" --no-session --no-context-files --no-skills --no-prompt-templates --no-themes --no-mcp)
 
-if [ "$1" = "list" ]; then
-  BASE_URL=$(start_stub)
+if [ "$MODE" = "list" ]; then
+  if [ -n "$REAL_URL" ]; then
+    BASE_URL="$REAL_URL"
+    # Verify the real server is reachable before proceeding
+    for _ in 1 2 3 4 5; do curl -fsS "$BASE_URL/v1/models" >/dev/null 2>&1 && break || sleep 0.2; done
+    curl -fsS "$BASE_URL/v1/models" >/dev/null 2>&1 || { echo "error: cannot reach $BASE_URL/v1/models" >&2; exit 1; }
+  else
+    BASE_URL=$(start_stub)
+    # Wait until the stub answers discovery, then list models headlessly.
+    for _ in 1 2 3 4 5 6 7 8 9 10; do curl -fsS "$BASE_URL/v1/models" >/dev/null && break || sleep 0.2; done
+  fi
   write_settings "$BASE_URL"
-  # Wait until the stub answers discovery, then list models headlessly.
-  for _ in 1 2 3 4 5 6 7 8 9 10; do curl -fsS "$BASE_URL/v1/models" >/dev/null && break || sleep 0.2; done
   trap 'cleanup_env "$TMP"' EXIT
   set +e
   pi "${PI_FLAGS[@]}" --list-models
@@ -99,8 +130,12 @@ if [ "$1" = "list" ]; then
   exit "$STATUS"
 fi
 
-# ui: leave the stub and a tmux session running; user attaches manually.
-BASE_URL=$(start_stub)
+# ui: leave the stub (or real server reference) and a tmux session running; user attaches manually.
+if [ -n "$REAL_URL" ]; then
+  BASE_URL="$REAL_URL"
+else
+  BASE_URL=$(start_stub)
+fi
 write_settings "$BASE_URL"
 SESSION="pi-isolated-$(basename "$TMP" | tr -cd 'A-Za-z0-9-')"
 echo "$SESSION" > "$TMP/tmux-session"
@@ -108,6 +143,10 @@ tmux new-session -d -s "$SESSION" -c "$REPO_ROOT" \
   "PI_CODING_AGENT_DIR='$AGENT_DIR' pi ${PI_FLAGS[*]} --verbose; echo; echo 'pi exited; run: bash $SCRIPT_DIR/isolated-pi.sh cleanup $TMP'; exec bash"
 echo "Isolated environment ready:"
 echo "  agent dir: $AGENT_DIR"
-echo "  stub:      $BASE_URL (state: curl $BASE_URL/__state; log: curl $BASE_URL/__log)"
+if [ -n "$REAL_URL" ]; then
+  echo "  server:    $BASE_URL (real llama-swap)"
+else
+  echo "  stub:      $BASE_URL (state: curl $BASE_URL/__state; log: curl $BASE_URL/__log)"
+fi
 echo "  tmux:      tmux attach -t $SESSION"
 echo "  cleanup:   bash $SCRIPT_DIR/isolated-pi.sh cleanup $TMP"
