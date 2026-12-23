@@ -192,9 +192,10 @@ Automated via [`.github/workflows/publish.yml`](../.github/workflows/publish.yml
 using npm OIDC trusted publishing (no token secret). Develop on `dev`
 (no versions, tags, or publishes needed — clone the repo to develop);
 when something is stable, merge `dev` → `main`. The workflow then runs
-the tests and typecheck, publishes the `package.json` version (bumping
-the patch version first if that one is already on npm), tags it
-(`vX.Y.Z`), and commits any bump back to `main`. Docs-only pushes to
+the tests and typecheck, builds an npm tarball, publishes the
+`package.json` version (bumping the patch version first if that one is
+already on npm), tags it (`vX.Y.Z`), creates a GitHub release with the
+tarball attached, and commits any bump back to `main`. Docs-only pushes to
 `main` are ignored. One-time setup: register the workflow as a trusted
 publisher on the package's npmjs.com settings page (Repository:
 `Paxjy/pi-better-llama-swap`, Workflow file: `publish.yml`) with

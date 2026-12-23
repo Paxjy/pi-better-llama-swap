@@ -1,7 +1,8 @@
 name: Publish to npm
 
 # Triggered by pushes to main (merges from dev). The workflow tests,
-# publishes, tags, and bumps package.json back — no manual version
+# builds an npm tarball, publishes, tags, creates a GitHub release with
+# that tarball, and bumps package.json back — no manual version
 # numbers or tags needed. The published version is the one in
 # package.json; if that version is already on npm, the patch version
 # is bumped first. Publishing uses npm OIDC trusted publishing (no
@@ -59,13 +60,11 @@ jobs:
             echo "bumped=true" >> "$GITHUB_OUTPUT"
           fi
           echo "version=$PKG_VERSION" >> "$GITHUB_OUTPUT"
+          npm pack --pack-destination "$RUNNER_TEMP"
+          ARTIFACT="$RUNNER_TEMP/pi-better-llama-swap-${PKG_VERSION}.tgz"
+          test -f "$ARTIFACT"
+          echo "artifact=$ARTIFACT" >> "$GITHUB_OUTPUT"
           npm publish --provenance
-      - name: Tag the published version
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag "v${{ steps.publish.outputs.version }}"
-          git push origin "v${{ steps.publish.outputs.version }}"
       - name: Commit the version bump back to main
         if: steps.publish.outputs.bumped == 'true'
         run: |
@@ -74,3 +73,32 @@ jobs:
           git add package.json package-lock.json
           git commit -m "chore: release v${{ steps.publish.outputs.version }} [skip ci]"
           git push
+      - name: Tag the published version
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag "v${{ steps.publish.outputs.version }}"
+          git push origin "v${{ steps.publish.outputs.version }}"
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION="${{ steps.publish.outputs.version }}"
+          NOTES="$RUNNER_TEMP/release-notes.md"
+          {
+            echo "## Automated release"
+            echo
+            echo "pi-better-llama-swap ${VERSION} was built and published by GitHub Actions."
+            echo
+            echo "The npm tarball is attached. See CHANGELOG.md for details."
+          } > "$NOTES"
+          if gh release view "v${VERSION}" >/dev/null 2>&1; then
+            gh release edit "v${VERSION}" --notes-file "$NOTES"
+            gh release upload "v${VERSION}" "${{ steps.publish.outputs.artifact }}" --clobber
+          else
+            gh release create "v${VERSION}" \
+              --title "v${VERSION}" \
+              --notes-file "$NOTES" \
+              --verify-tag \
+              "${{ steps.publish.outputs.artifact }}"
+          fi
