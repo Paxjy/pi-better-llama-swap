@@ -18,8 +18,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ProviderConfig, ProviderModelConfig } from "@earendil-works/pi-coding-agent";
 import type { RefreshModelsContext } from "@earendil-works/pi-ai";
-import { loadCacheSnapshot, saveCacheSnapshot } from "../src/cache.ts";
-import { registerProviders, type ProvidersHandle } from "../src/register.ts";
+import {
+  loadCacheSnapshot,
+  loadRadianceCacheSnapshot,
+  saveCacheSnapshot,
+  saveRadianceCacheSnapshot,
+} from "../src/cache.ts";
+import { registerProviders } from "../src/register.ts";
 import type { ResolvedConfig } from "../src/types.ts";
 
 const FIXTURE = JSON.parse(
@@ -868,6 +873,148 @@ test("Radiance registration maps max_model_len, efforts, and input", async () =>
   }
 });
 
+test("Radiance registration does not apply the llama-swap exclude pattern", async () => {
+  const payload = JSON.parse(JSON.stringify(RADIANCE_FIXTURE)) as { data: Array<Record<string, unknown>> };
+  payload.data[0].id = "image-model-1";
+  const restore = stubFetch(() => jsonResponse(payload));
+  try {
+    // A config whose exclude pattern would hide this ID for llama-swap:
+    // Radiance deliberately bypasses the global exclude.
+    const { pi, registrations } = fakePi();
+    await registerProviders(pi, { ...RADIANCE_CONFIG, excludePattern: "image-.*" });
+    const models = registrations[0].config.models as Array<{ id: string }>;
+    assert.deepEqual(models.map((model) => model.id), ["image-model-1"]);
+    // Control: the same pattern excludes a llama-swap model.
+    const llamaPi = fakePi();
+    await registerProviders(llamaPi.pi, { ...CONFIG, excludePattern: "image-.*" });
+    const llamaModels = llamaPi.registrations[0].config.models as Array<{ id: string }>;
+    assert.equal(llamaModels.some((model) => model.id.startsWith("image-")), false);
+  } finally {
+    restore();
+  }
+});
+
+function radianceConfigWithCache(overrides: Partial<ResolvedConfig> = {}): ResolvedConfig {
+  return configWithCache({
+    instances: [{ kind: "radiance", baseUrl: "http://localhost:8181", provider: "radiance", apiKey: "radiance", maxTokens: 16384 }],
+    ...overrides,
+  });
+}
+
+test("Radiance successful discovery writes a Radiance cache snapshot", async () => {
+  const config = radianceConfigWithCache();
+  const restore = stubFetch(() => jsonResponse(RADIANCE_FIXTURE));
+  try {
+    const { pi } = fakePi();
+    await registerProviders(pi, config);
+    const snap = loadRadianceCacheSnapshot(config.cacheFile, "http://localhost:8181");
+    assert.deepEqual(snap?.entries.map((e) => e.id), ["Muse-Glimmer-1.5-30B"]);
+    assert.ok((snap?.discoveredAt ?? 0) > 0);
+  } finally {
+    restore();
+  }
+});
+
+test("Radiance failed discovery restores the persisted snapshot", async () => {
+  const config = radianceConfigWithCache();
+  saveRadianceCacheSnapshot(
+    config.cacheFile,
+    "http://localhost:8181",
+    [{ id: "Cached-1", max_model_len: 131072, capabilities: { reasoning: true, reasoning_efforts: ["low", "high"] } }],
+    Date.now(),
+  );
+  const restore = stubFetch(() => new Response("down", { status: 500 }));
+  try {
+    const { pi, registrations } = fakePi();
+    const handle = await registerProviders(pi, config);
+    assert.equal(registrations.length, 1);
+    const models = registrations[0].config.models as Array<{ id: string; contextWindow: number }>;
+    assert.deepEqual(models.map((m) => m.id), ["Cached-1"]);
+    assert.equal(models[0].contextWindow, 131072);
+    assert.equal(handle.getState("radiance")?.servedFromCache, true);
+  } finally {
+    restore();
+  }
+});
+
+test("Radiance bare live entry fills capabilities from cache but keeps live max_model_len", async () => {
+  const config = radianceConfigWithCache();
+  saveRadianceCacheSnapshot(
+    config.cacheFile,
+    "http://localhost:8181",
+    [{ id: "M1", max_model_len: 65536, capabilities: { reasoning: true, reasoning_efforts: ["low", "high"] } }],
+    Date.now(),
+  );
+  const restore = stubFetch(() => jsonResponse({ data: [{ id: "M1", max_model_len: 131072 }] }));
+  try {
+    const { pi, registrations } = fakePi();
+    await registerProviders(pi, config);
+    const models = registrations[0].config.models as Array<{
+      id: string;
+      contextWindow: number;
+      thinkingLevelMap?: Record<string, string | null>;
+    }>;
+    assert.equal(models[0].contextWindow, 131072);
+    assert.equal(models[0].thinkingLevelMap?.low, "low");
+    assert.equal(models[0].thinkingLevelMap?.high, "high");
+  } finally {
+    restore();
+  }
+});
+
+test("Radiance persistCache: false writes no Radiance cache", async () => {
+  const config = radianceConfigWithCache({ persistCache: false });
+  const restore = stubFetch(() => jsonResponse(RADIANCE_FIXTURE));
+  try {
+    const { pi } = fakePi();
+    await registerProviders(pi, config);
+    assert.equal(loadRadianceCacheSnapshot(config.cacheFile, "http://localhost:8181"), null);
+  } finally {
+    restore();
+  }
+});
+
+test("Radiance refresh queues bare models for the load offer and reports new IDs", async () => {
+  const config = radianceConfigWithCache();
+  const restore = stubFetch(() => jsonResponse({
+    data: [
+      { id: "Enriched-1", max_model_len: 65536, capabilities: { reasoning: true, reasoning_efforts: ["low"] } },
+      { id: "Cold-1", max_model_len: 131072 },
+    ],
+  }));
+  try {
+    const { pi } = fakePi();
+    const handle = await registerProviders(pi, config);
+    const state = handle.getState("radiance");
+    assert.deepEqual([...(state?.pendingOfferIds ?? [])].sort(), ["Cold-1"]);
+  } finally {
+    restore();
+  }
+});
+
+test("Radiance first refresh seeded from cache queues only newly-seen bare IDs", async () => {
+  const config = radianceConfigWithCache();
+  saveRadianceCacheSnapshot(
+    config.cacheFile,
+    "http://localhost:8181",
+    [{ id: "Known-Bare", max_model_len: 65536 }],
+    Date.now(),
+  );
+  const restore = stubFetch(() => jsonResponse({
+    data: [
+      { id: "Known-Bare", max_model_len: 65536 },
+      { id: "New-Bare", max_model_len: 131072 },
+    ],
+  }));
+  try {
+    const { pi } = fakePi();
+    const handle = await registerProviders(pi, config);
+    assert.deepEqual([...(handle.getState("radiance")?.pendingOfferIds ?? [])], ["New-Bare"]);
+  } finally {
+    restore();
+  }
+});
+
 test("Radiance discovery sends the configured API key", async () => {
   let authorization: string | null = null;
   const restore = stubFetch((_url, init) => {
@@ -925,6 +1072,47 @@ test("Radiance discovery failure serves the last good catalog", async () => {
     const state = handle.getState("radiance");
     assert.equal(state?.models.length, 1);
     assert.equal(state?.lastError, outcome.error);
+  } finally {
+    restore();
+  }
+});
+
+test("Radiance refreshModels with allowNetwork: false restores the persisted snapshot", async () => {
+  const config = radianceConfigWithCache();
+  // Seed the sidecar with a snapshot, then fail all network discovery.
+  saveRadianceCacheSnapshot(config.cacheFile, "http://localhost:8181", [
+    { id: "Cached-7B", max_model_len: 131072, capabilities: { reasoning: true, reasoning_efforts: ["low", "high"] } },
+  ], Date.now());
+  const restore = stubFetch(() => new Response("down", { status: 500 }));
+  try {
+    const { pi, registrations } = fakePi();
+    await registerProviders(pi, config);
+    const refresh = registrations[0].config.refreshModels;
+    assert.ok(refresh);
+    const models = await refresh(refreshContext(false));
+    assert.deepEqual(models.map((model) => model.id), ["Cached-7B"]);
+  } finally {
+    restore();
+  }
+});
+
+test("Radiance seeded-cache metadata change applies immediately without a hold", async () => {
+  const config = radianceConfigWithCache();
+  saveRadianceCacheSnapshot(config.cacheFile, "http://localhost:8181", [
+    { id: "Glimmer-1.5-30B", max_model_len: 131072, capabilities: { reasoning: true, reasoning_efforts: ["low", "high"] } },
+  ], Date.now());
+  const live = JSON.parse(JSON.stringify(RADIANCE_FIXTURE)) as { data: Array<Record<string, unknown>> };
+  live.data[0].id = "Glimmer-1.5-30B";
+  const restore = stubFetch(() => jsonResponse(live));
+  try {
+    const { pi } = fakePi();
+    const handle = await registerProviders(pi, config);
+    const outcome = await handle.refreshInstance(config.instances[0]);
+    assert.equal(outcome.error, null);
+    assert.equal(outcome.held, false);
+    assert.equal(outcome.mismatchPending, false);
+    assert.equal(outcome.models.length, 1);
+    assert.equal(outcome.models[0].contextWindow, 262144);
   } finally {
     restore();
   }

@@ -24,17 +24,31 @@
  *    unload unless the caller aborted.
  */
 
-import type { discoverModelsDetailed } from "./discover.ts";
-import type { loadModel, unloadModel, LoadFailureReason } from "./load.ts";
-import type { LlamaSwapModelEntry } from "./types.ts";
-import type { PiModelConfig } from "./models.ts";
+import type { LoadOptions, unloadModel, LoadFailureReason } from "./load.ts";
+import type { InstanceKind } from "./types.ts";
+import type { PiModelConfig } from "./types.ts";
 
 export interface RefreshOutcomeLike {
   error: string | null;
   models: PiModelConfig[];
 }
 
-export interface EnrichDeps {
+/** Minimal raw-entry shape the sequencing needs: an ID and whatever
+ * kind-specific loaded-state fields the `wasLoadedBefore` predicate reads. */
+export interface ProbeEntry {
+  id: string;
+}
+
+export interface EnrichDiscoveryResult<E extends ProbeEntry> {
+  entries: readonly E[];
+  error: string | null;
+  aborted: boolean;
+}
+
+/** One provider kind's enrichment wiring. Both llama-swap and Radiance
+ * share `enrichModel`/`enrichBatch`; the kind only differs in how it
+ * discovers, loads, unloads, and recognizes an already-loaded model. */
+export interface EnrichDeps<E extends ProbeEntry = ProbeEntry> {
   baseUrl: string;
   apiKey: string;
   fetchTimeoutMs: number;
@@ -42,9 +56,20 @@ export interface EnrichDeps {
   unloadTimeoutMs: number;
   signal?: AbortSignal;
   log?: (message: string) => void;
-  load: typeof loadModel;
+  load: (options: LoadOptions) => Promise<import("./load.ts").LoadResult>;
   unload: typeof unloadModel;
-  discover: typeof discoverModelsDetailed;
+  discover: (options: {
+    baseUrl: string;
+    apiKey?: string;
+    signal?: AbortSignal;
+    timeoutMs: number;
+    log?: (message: string) => void;
+  }) => Promise<EnrichDiscoveryResult<E>>;
+  /** True when a pre-probe entry shows the model was already loaded
+   * (llama-swap `status: loaded`, Radiance `state: resident`). */
+  wasLoadedBefore: (entries: readonly E[], modelId: string) => boolean;
+  /** Kind passed to `unloadModel` so it picks the right route. */
+  unloadKind: InstanceKind;
   refresh: (signal?: AbortSignal) => Promise<RefreshOutcomeLike>;
 }
 
@@ -55,8 +80,10 @@ export interface ReprobeDeps {
   unloadTimeoutMs: number;
   signal?: AbortSignal;
   log?: (message: string) => void;
-  load: typeof loadModel;
+  load: (options: LoadOptions) => Promise<import("./load.ts").LoadResult>;
   unload: typeof unloadModel;
+  /** Kind passed to `unloadModel` so it picks the right route. */
+  unloadKind: InstanceKind;
   refresh: (signal?: AbortSignal) => Promise<RefreshOutcomeLike>;
 }
 
@@ -86,22 +113,13 @@ export interface EnrichOutcome {
   preCheckError?: string;
 }
 
-function wasLoadedBefore(
-  entries: readonly LlamaSwapModelEntry[],
-  modelId: string,
-): boolean {
-  return entries.some(
-    (entry) => entry.id === modelId && entry.status?.value === "loaded",
-  );
-}
-
 /**
  * Consent-gated load → rediscover → unload for one model. Returns an
  * {@link EnrichOutcome} describing success, the load failure reason, and
  * whether a cleanup unload failed.
  */
-export async function enrichModel(
-  deps: EnrichDeps,
+export async function enrichModel<E extends ProbeEntry>(
+  deps: EnrichDeps<E>,
   modelId: string,
   activeModelId?: string,
 ): Promise<EnrichOutcome> {
@@ -109,6 +127,7 @@ export async function enrichModel(
   if (!keepLoaded) {
     const before = await deps.discover({
       baseUrl: deps.baseUrl,
+      apiKey: deps.apiKey,
       signal: deps.signal,
       timeoutMs: deps.fetchTimeoutMs,
       log: deps.log,
@@ -123,7 +142,7 @@ export async function enrichModel(
       deps.log?.(`Skipping ${modelId}: pre-probe discovery failed (${before.error})`);
       return { ok: false, preCheckError: before.error };
     }
-    keepLoaded = wasLoadedBefore(before.entries, modelId);
+    keepLoaded = deps.wasLoadedBefore(before.entries, modelId);
   }
   let unloadFailed = false;
   const attemptUnload = async (): Promise<void> => {
@@ -131,6 +150,7 @@ export async function enrichModel(
       baseUrl: deps.baseUrl,
       apiKey: deps.apiKey,
       modelId,
+      kind: deps.unloadKind,
       signal: deps.signal,
       timeoutMs: deps.unloadTimeoutMs,
       log: deps.log,
@@ -186,8 +206,8 @@ export async function enrichModel(
  * chunk-relative rather than a completed count: parallel members of a
  * chunk have not completed when their progress is reported.
  */
-export async function enrichBatch(
-  deps: EnrichDeps,
+export async function enrichBatch<E extends ProbeEntry>(
+  deps: EnrichDeps<E>,
   modelIds: readonly string[],
   activeModelId: string | undefined,
   maxParallel: number,
@@ -220,6 +240,7 @@ export async function reprobeModel(
       baseUrl: deps.baseUrl,
       apiKey: deps.apiKey,
       modelId,
+      kind: deps.unloadKind,
       signal: deps.signal,
       timeoutMs: deps.unloadTimeoutMs,
       log: deps.log,

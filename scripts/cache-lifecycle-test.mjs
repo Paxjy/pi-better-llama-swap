@@ -236,7 +236,7 @@ try {
   await chooseOption("No");
   await waitPane("keeping last known metadata");
   assertCached("Alpha", 65_536, ["low", "medium", "high"]);
-  send("/llama-swap-refresh");
+  send("/harbor-refresh");
   send("Enter");
   await waitFor(() => cacheEntry("Alpha")?.context_length === 100_000, "live refresh cache");
   assertCached("Alpha", 100_000, ["high"]);
@@ -244,7 +244,7 @@ try {
   const liveAfterRefresh = listModels();
   assertListed(liveAfterRefresh, "Alpha", "100K", "yes");
   assertListed(liveAfterRefresh, "Beta", "65.5K", "yes");
-  console.log("✓ mismatch No keeps cache; /llama-swap-refresh applies live values");
+  console.log("✓ mismatch No keeps cache; /harbor-refresh applies live values");
 
   // E. A second changed value verifies the affirmative approval path.
   await setModels([

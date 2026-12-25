@@ -13,6 +13,8 @@
  */
 
 import type { InstanceKind } from "./types.ts";
+import { PROVIDER_KINDS } from "./providers.ts";
+import { DEFAULT_POST_TIMEOUT_MS, classifyFetchError, requestSignals } from "./http.ts";
 
 export interface LoadOptions {
   /** Root base URL without `/v1`, e.g. `http://localhost:8080`. */
@@ -73,52 +75,41 @@ export function localUnloadTargets(
 
 export type UnloadOptions = Omit<LoadOptions, "modelId"> & {
   modelId: string;
-  /** Radiance uses its admin API; llama-swap uses its model API. */
-  kind?: InstanceKind;
+  /** Radiance uses its admin API; llama-swap uses its model API.
+   * Required: an omitted kind must never silently pick a route. */
+  kind: InstanceKind;
 };
 
-function isAbortError(error: unknown): boolean {
-  if (typeof error === "object" && error !== null && "name" in error) {
-    return (error as { name?: unknown }).name === "AbortError";
+/** Outcome of resolving an unload command's target, before any prompt or POST. */
+export type UnloadTargetResolution =
+  | { ok: true; target: LocalUnloadTarget }
+  | { ok: false; reason: "no-current-model" | "not-local" | "ambiguous" };
+
+/**
+ * Resolve an unload command's target from its argument (or, when omitted,
+ * the currently selected model) against the registered local providers.
+ * Pure: no UI, no network — callers notify from the `reason` and only
+ * confirm/POST on `ok`.
+ */
+export function resolveUnloadTarget(
+  args: string,
+  currentModel: { id: string; provider: string } | undefined,
+  providers: readonly LocalProviderModels[],
+  kind: InstanceKind,
+): UnloadTargetResolution {
+  const modelId = args.trim();
+  let provider: string | undefined;
+  let resolvedId = modelId;
+  if (!resolvedId) {
+    if (!currentModel) return { ok: false, reason: "no-current-model" };
+    resolvedId = currentModel.id;
+    provider = currentModel.provider;
   }
-  return false;
-}
-
-interface RequestSignals {
-  signal: AbortSignal;
-  /** True once the internal timeout fired (vs. the caller aborting). */
-  timedOut: () => boolean;
-}
-
-const MAX_TIMEOUT_MS = 2_147_483_647;
-
-function requestSignals(
-  signal: AbortSignal | undefined,
-  timeoutMs: number,
-): RequestSignals {
-  const effectiveTimeout =
-    Number.isSafeInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= MAX_TIMEOUT_MS
-      ? timeoutMs
-      : 60_000;
-  const timeout = AbortSignal.timeout(effectiveTimeout);
-  let timedOut = false;
-  timeout.addEventListener("abort", () => {
-    timedOut = true;
-  }, { once: true });
-  return {
-    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-    timedOut: () => timedOut,
-  };
-}
-
-function failureReason(
-  error: unknown,
-  signals: RequestSignals,
-  callerSignal: AbortSignal | undefined,
-): LoadFailureReason {
-  if (signals.timedOut()) return "timeout";
-  if (callerSignal?.aborted === true || isAbortError(error)) return "aborted";
-  return "network";
+  const targets = localUnloadTargets(resolvedId, providers, provider, kind);
+  if (targets.length === 0) return { ok: false, reason: "not-local" };
+  if (targets.length > 1) return { ok: false, reason: "ambiguous" };
+  const target = targets[0];
+  return target ? { ok: true, target } : { ok: false, reason: "not-local" };
 }
 
 function rootUrl(baseUrl: string): string {
@@ -130,81 +121,86 @@ function authHeaders(apiKey: string): Record<string, string> {
 }
 
 /**
- * Trigger a load of `modelId` with one minimal chat completion.
- * Returns `{ ok: true }` on a 2xx response, or a reasoned failure (never
- * throws for network/HTTP/abort failures). A Strata model loads fine but
- * still reports no efforts afterwards — that is expected, not a failure.
+ * One authenticated POST with the shared failure classification.
+ * `label` ("Load"/"Unload") only shapes log lines; the returned reason
+ * is identical for every caller. Never throws.
  */
-export async function loadModel(options: LoadOptions): Promise<LoadResult> {
+async function postRequest(
+  options: LoadOptions | UnloadOptions,
+  path: string,
+  body?: string,
+): Promise<LoadResult> {
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
   if (typeof fetchImpl !== "function") {
-    options.log?.("Load failed: fetch is unavailable");
+    options.log?.(`${labelFor(path)} failed: fetch is unavailable`);
     return { ok: false, reason: "network" };
   }
-  const signals = requestSignals(options.signal, options.timeoutMs ?? 60_000);
+  const signals = requestSignals(options.signal, options.timeoutMs, DEFAULT_POST_TIMEOUT_MS);
   try {
-    const response = await fetchImpl(`${rootUrl(options.baseUrl)}/v1/chat/completions`, {
+    const response = await fetchImpl(`${rootUrl(options.baseUrl)}${path}`, {
       method: "POST",
-      headers: {
-        ...authHeaders(options.apiKey),
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        model: options.modelId,
-        messages: [{ role: "user", content: "hi" }],
-        max_tokens: 1,
-        stream: false,
-      }),
+      headers: body
+        ? { ...authHeaders(options.apiKey), "Content-Type": "application/json" }
+        : authHeaders(options.apiKey),
+      ...(body ? { body } : {}),
       signal: signals.signal,
     });
     if (!response.ok) {
-      options.log?.(`Load failed: HTTP ${response.status}`);
+      options.log?.(`${labelFor(path)} failed: HTTP ${response.status}`);
       return { ok: false, reason: "http", status: response.status };
     }
     return { ok: true };
   } catch (error) {
-    const reason = failureReason(error, signals, options.signal);
-    options.log?.(`Load ${reason === "aborted" ? "aborted" : `failed (${reason})`}`);
+    const reason = classifyFetchError(error, signals, options.signal);
+    options.log?.(`${labelFor(path)} ${reason === "aborted" ? "aborted" : `failed (${reason})`}`);
     return { ok: false, reason };
   }
 }
 
+/** Log wording keyed by route shape: chat/admin loads say "Load",
+ * unload routes say "Unload". */
+function labelFor(path: string): "Load" | "Unload" {
+  return path.includes("/unload") ? "Unload" : "Load";
+}
+
+/**
+ * Load a model for `kind` using the descriptor's load request shape
+ * (chat-probe body or bodyless admin POST). Returns `{ ok: true }` on
+ * a 2xx response, or a reasoned failure (never throws). Only ever
+ * called from consent-gated flows.
+ */
+export async function loadKindModel(kind: InstanceKind, options: LoadOptions): Promise<LoadResult> {
+  const shape = PROVIDER_KINDS[kind].loadRequest;
+  if (!shape) return { ok: false, reason: "http", status: 404 };
+  return postRequest(options, shape.path(options.modelId), shape.body?.(options.modelId));
+}
+
+/**
+ * Trigger a load of `modelId` with one minimal chat completion
+ * (llama-swap has no `/load` endpoint). Thin wrapper over
+ * `loadKindModel` for the llama-swap kind.
+ */
+export async function loadModel(options: LoadOptions): Promise<LoadResult> {
+  return loadKindModel("llama-swap", options);
+}
+
+/**
+ * Load a Radiance model explicitly: `POST /admin/models/{modelId}/load`,
+ * which waits for the load by default. Thin wrapper over
+ * `loadKindModel` for the Radiance kind.
+ */
+export async function loadRadianceModel(options: LoadOptions): Promise<LoadResult> {
+  return loadKindModel("radiance", options);
+}
+
 /**
  * Unload a model after a discovery load, or for an explicit local unload
- * command/model-change confirmation. llama-swap uses
- * `/api/models/unload/{modelId}`; Radiance uses
- * `/admin/models/{modelId}/unload`. Cached capabilities persist while
- * unloaded. Returns `{ ok: true }` on a 2xx response (including Radiance's
- * 202 while stopping), or a reasoned failure (never throws).
+ * command/model-change confirmation. The route comes from the kind's
+ * descriptor (`UnloadOptions.kind` is required — an omitted kind must
+ * never silently pick a route). Cached capabilities persist while
+ * unloaded. Returns `{ ok: true }` on a 2xx response (including
+ * Radiance's 202 while stopping), or a reasoned failure (never throws).
  */
 export async function unloadModel(options: UnloadOptions): Promise<LoadResult> {
-  const fetchImpl = options.fetchImpl ?? globalThis.fetch;
-  if (typeof fetchImpl !== "function") {
-    options.log?.("Unload failed: fetch is unavailable");
-    return { ok: false, reason: "network" };
-  }
-  const signals = requestSignals(options.signal, options.timeoutMs ?? 60_000);
-  try {
-    const encodedModelId = encodeURIComponent(options.modelId);
-    const path = options.kind === "radiance"
-      ? `/admin/models/${encodedModelId}/unload`
-      : `/api/models/unload/${encodedModelId}`;
-    const response = await fetchImpl(
-      `${rootUrl(options.baseUrl)}${path}`,
-      {
-        method: "POST",
-        headers: authHeaders(options.apiKey),
-        signal: signals.signal,
-      },
-    );
-    if (!response.ok) {
-      options.log?.(`Unload failed: HTTP ${response.status}`);
-      return { ok: false, reason: "http", status: response.status };
-    }
-    return { ok: true };
-  } catch (error) {
-    const reason = failureReason(error, signals, options.signal);
-    options.log?.(`Unload ${reason === "aborted" ? "aborted" : `failed (${reason})`}`);
-    return { ok: false, reason };
-  }
+  return postRequest(options, PROVIDER_KINDS[options.kind].unloadPath(options.modelId));
 }

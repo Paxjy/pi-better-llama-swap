@@ -1,3 +1,6 @@
+import { PROVIDER_KINDS, displayLabel } from "./providers.ts";
+import type { InstanceKind } from "./types.ts";
+
 /**
  * Pure outcome-notice wording for one instance's last refresh.
  *
@@ -9,7 +12,7 @@ export interface DiscoveryOutcome {
   provider: string;
   baseUrl: string;
   /** Discovery kind; defaults to llama-swap for existing callers/tests. */
-  kind?: "llama-swap" | "radiance";
+  kind?: InstanceKind;
   /** Last discovery error, or null on success. */
   lastError: string | null;
   /** Model count from the last successful discovery. */
@@ -43,9 +46,9 @@ export function formatAge(ageMs: number): string {
 
 export function outcomeNotice(outcome: DiscoveryOutcome): OutcomeNotice | null {
   const { provider, baseUrl } = outcome;
-  const kind = outcome.kind ?? "llama-swap";
-  const label = kind === "radiance" ? "Radiance" : "llama-swap";
-  const envHint = kind === "radiance" ? "RADIANCE_URL" : "LLAMA_SWAP_URL";
+  const descriptor = PROVIDER_KINDS[outcome.kind ?? "llama-swap"];
+  const label = displayLabel(descriptor);
+  const envHint = `${descriptor.envPrefix}_URL`;
   if (outcome.lastError) {
     // Serving a restored snapshot: say so, with its age, instead of
     // implying /model is empty or that this is a first load.
@@ -84,13 +87,14 @@ export function outcomeNotice(outcome: DiscoveryOutcome): OutcomeNotice | null {
  */
 export function defaultApiKeyReminder(
   provider: string,
-  kind: "llama-swap" | "radiance",
+  kind: InstanceKind,
 ): { message: string; type: "info" } {
-  if (kind === "radiance") {
+  const descriptor = PROVIDER_KINDS[kind];
+  if (descriptor.discoverAuth === "bearer-if-present") {
     return {
       message:
         `${provider}: no API key configured — run /login ${provider} to set one ` +
-        `(or set RADIANCE_API_KEY); authenticated Radiance servers reject keyless discovery.`,
+        `(or set ${descriptor.envPrefix}_API_KEY); authenticated servers reject keyless discovery.`,
       type: "info",
     };
   }

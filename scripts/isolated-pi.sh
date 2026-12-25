@@ -4,6 +4,7 @@
 #   bash scripts/isolated-pi.sh list     # headless: pi --list-models against a stub
 #   bash scripts/isolated-pi.sh ui       # interactive: pi in tmux against a stub
 #   bash scripts/isolated-pi.sh cleanup <dir>  # tear down a `ui` environment
+#   bash scripts/isolated-pi.sh list --kind radiance  # Radiance-shaped stub catalog
 #
 # Pass --url <url> to test against a real llama-swap server instead of the
 # stub. The server must already be running and reachable at that URL.
@@ -54,8 +55,9 @@ fi
 MODE="$1"
 shift
 
-# Parse --url flag if present
+# Parse --url / --kind flags if present
 REAL_URL=""
+KIND="llama-swap"
 while [ $# -gt 0 ]; do
   case "$1" in
     --url)
@@ -63,11 +65,17 @@ while [ $# -gt 0 ]; do
       REAL_URL="$2"
       shift 2
       ;;
+    --kind)
+      [ $# -ge 2 ] || usage
+      KIND="$2"
+      shift 2
+      ;;
     *)
       usage
       ;;
   esac
 done
+case "$KIND" in llama-swap|radiance) ;; *) usage ;; esac
 
 case "$MODE" in list|ui) ;; *) usage ;; esac
 
@@ -78,30 +86,51 @@ touch "$TMP/.isolated-pi-harness"
 
 write_settings() {
   local base_url="$1"
-  node -e '
-    const fs = require("node:fs");
-    const settings = {
-      packages: [process.argv[1]],
-      defaultProvider: "llama-swap",
-      defaultModel: "Enriched-8B",
-      "llama-swap": {
-        url: process.argv[2],
-        provider: "llama-swap",
-        apiKey: "test-key",
-        contextWindow: 128000,
-        maxTokens: 32768,
-        promptLoad: true,
-        timeoutMs: 2000,
-        loadTimeoutMs: 5000,
-        verbose: true,
-      },
-    };
-    fs.writeFileSync(process.argv[3], JSON.stringify(settings, null, 2) + "\n");
-  ' "$REPO_ROOT" "$base_url" "$AGENT_DIR/settings.json"
+  if [ "$KIND" = "radiance" ]; then
+    node -e '
+      const fs = require("node:fs");
+      const settings = {
+        packages: [process.argv[1]],
+        defaultProvider: "radiance",
+        defaultModel: "Radiance-7B",
+        // Dead llama-swap section: without it loadConfig adds a default
+        // instance that discovers against whatever real server is local.
+        "llama-swap": { url: "http://127.0.0.1:1" },
+        radiance: {
+          url: process.argv[2],
+          provider: "radiance",
+          apiKey: "test-key",
+          maxTokens: 16384,
+        },
+      };
+      fs.writeFileSync(process.argv[3], JSON.stringify(settings, null, 2) + "\n");
+    ' "$REPO_ROOT" "$base_url" "$AGENT_DIR/settings.json"
+  else
+    node -e '
+      const fs = require("node:fs");
+      const settings = {
+        packages: [process.argv[1]],
+        defaultProvider: "llama-swap",
+        defaultModel: "Enriched-8B",
+        "llama-swap": {
+          url: process.argv[2],
+          provider: "llama-swap",
+          apiKey: "test-key",
+          contextWindow: 128000,
+          maxTokens: 32768,
+          promptLoad: true,
+          timeoutMs: 2000,
+          loadTimeoutMs: 5000,
+          verbose: true,
+        },
+      };
+      fs.writeFileSync(process.argv[3], JSON.stringify(settings, null, 2) + "\n");
+    ' "$REPO_ROOT" "$base_url" "$AGENT_DIR/settings.json"
+  fi
 }
 
 start_stub() {
-  STUB_INFO_FILE="$TMP/stub-info.json" node "$STUB" >"$TMP/stub.log" 2>&1 &
+  STUB_MODE="$KIND" STUB_INFO_FILE="$TMP/stub-info.json" node "$STUB" >"$TMP/stub.log" 2>&1 &
   local tries=50
   while [ ! -f "$TMP/stub-info.json" ] && [ "$tries" -gt 0 ]; do sleep 0.1; tries=$((tries - 1)); done
   [ -f "$TMP/stub-info.json" ] || { echo "stub did not start; see $TMP/stub.log" >&2; exit 1; }

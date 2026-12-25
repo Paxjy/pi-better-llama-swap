@@ -14,6 +14,7 @@ import {
   type EnrichDeps,
   type ReprobeDeps,
 } from "../src/enrich.ts";
+import type { RadianceModelEntry } from "../src/radiance.ts";
 import type { LlamaSwapModelEntry } from "../src/types.ts";
 import type { LoadFailureReason } from "../src/load.ts";
 
@@ -46,7 +47,7 @@ function makeEnrichDeps(behavior: Behavior = {}) {
   const unloadCalls: Record<string, unknown>[] = [];
   const discoverCalls: Record<string, unknown>[] = [];
   const logs: string[] = [];
-  const deps: EnrichDeps = {
+  const deps: EnrichDeps<LlamaSwapModelEntry> = {
     baseUrl: "http://localhost:8080",
     apiKey: "k",
     fetchTimeoutMs: 1000,
@@ -80,6 +81,9 @@ function makeEnrichDeps(behavior: Behavior = {}) {
         aborted: false,
       };
     },
+    wasLoadedBefore: (entries, modelId) =>
+      entries.some((entry) => entry.id === modelId && entry.status?.value === "loaded"),
+    unloadKind: "llama-swap",
     refresh: async () => {
       calls.push("refresh");
       if (behavior.refreshThrows) throw new Error("refresh boom");
@@ -93,6 +97,7 @@ function makeReprobeDeps(behavior: Behavior = {}) {
   const { deps: enrichDeps, calls, loadCalls, unloadCalls, logs } =
     makeEnrichDeps(behavior);
   const deps: ReprobeDeps = {
+    unloadKind: "llama-swap",
     baseUrl: enrichDeps.baseUrl,
     apiKey: enrichDeps.apiKey,
     loadTimeoutMs: enrichDeps.loadTimeoutMs,
@@ -104,6 +109,75 @@ function makeReprobeDeps(behavior: Behavior = {}) {
   };
   return { deps, calls, loadCalls, unloadCalls, logs };
 }
+
+interface RadianceBehavior {
+  entries?: RadianceModelEntry[];
+  discoverError?: string | null;
+  loadResult?: boolean;
+  loadReason?: LoadFailureReason;
+  unloadResult?: boolean;
+  refreshError?: string | null;
+}
+
+function makeRadianceEnrichDeps(behavior: RadianceBehavior = {}) {
+  const calls: string[] = [];
+  const unloadCalls: Record<string, unknown>[] = [];
+  const deps: EnrichDeps<RadianceModelEntry> = {
+    baseUrl: "http://localhost:8181",
+    apiKey: "k",
+    fetchTimeoutMs: 1000,
+    loadTimeoutMs: 5000,
+    unloadTimeoutMs: 2000,
+    load: async (options) => {
+      calls.push(`load:${options.modelId}`);
+      if (behavior.loadResult === false) {
+        const reason = behavior.loadReason ?? "http";
+        return reason === "http" ? { ok: false, reason, status: 503 } : { ok: false, reason };
+      }
+      return { ok: true };
+    },
+    unload: async (options) => {
+      calls.push(`unload:${options.modelId}`);
+      unloadCalls.push(options as unknown as Record<string, unknown>);
+      return behavior.unloadResult === false ? { ok: false, reason: "http", status: 500 } : { ok: true };
+    },
+    discover: async () => {
+      calls.push("discover");
+      return { entries: behavior.entries ?? [], error: behavior.discoverError ?? null, aborted: false };
+    },
+    wasLoadedBefore: (entries, modelId) =>
+      entries.some((entry) => entry.id === modelId && entry.state === "resident"),
+    unloadKind: "radiance",
+    refresh: async () => {
+      calls.push("refresh");
+      return { error: behavior.refreshError ?? null, models: [] };
+    },
+  };
+  return { deps, calls, unloadCalls };
+}
+
+test("enrichModel works with Radiance deps: resident predicate, radiance unload kind, cleanup", async () => {
+  // The sequencing is shared with llama-swap; this pins only the
+  // Radiance-specific wiring: `state: resident` keeps the model loaded,
+  // unloads use kind "radiance", and a load failure still cleans up.
+  const cold = makeRadianceEnrichDeps({ entries: [{ id: "Cold-1B", max_model_len: 65536 }] });
+  assert.equal((await enrichModel(cold.deps, "Cold-1B", undefined)).ok, true);
+  assert.deepEqual(cold.calls, ["discover", "load:Cold-1B", "refresh", "unload:Cold-1B"]);
+  assert.equal(cold.unloadCalls[0].kind, "radiance");
+
+  const resident = makeRadianceEnrichDeps({ entries: [{ id: "Res-1B", state: "resident" }] });
+  await enrichModel(resident.deps, "Res-1B", undefined);
+  assert.deepEqual(resident.calls, ["discover", "load:Res-1B", "refresh"]);
+
+  const failed = makeRadianceEnrichDeps({ entries: [{ id: "Cold-1B" }], loadResult: false });
+  const outcome = await enrichModel(failed.deps, "Cold-1B", undefined);
+  assert.equal(outcome.loadFailure, "http");
+  assert.deepEqual(failed.calls, ["discover", "load:Cold-1B", "unload:Cold-1B"]);
+
+  const preCheck = makeRadianceEnrichDeps({ discoverError: "Discovery failed: HTTP 500" });
+  assert.equal((await enrichModel(preCheck.deps, "Cold-1B", undefined)).preCheckError, "Discovery failed: HTTP 500");
+  assert.deepEqual(preCheck.calls, ["discover"]);
+});
 
 test("enrichModel skips the pre-check and the unload for the active model", async () => {
   const { deps, calls } = makeEnrichDeps();
@@ -261,13 +335,14 @@ test("enrichModel forwards baseUrl, apiKey, and per-call timeouts", async () => 
       baseUrl: "http://localhost:8080",
       apiKey: "k",
       modelId: "Bare-7B",
+      kind: "llama-swap",
       signal: undefined,
       timeoutMs: 2000,
       log: deps.log,
     },
   ]);
   assert.deepEqual(discoverCalls, [
-    { baseUrl: "http://localhost:8080", signal: undefined, timeoutMs: 1000, log: deps.log },
+    { baseUrl: "http://localhost:8080", apiKey: "k", signal: undefined, timeoutMs: 1000, log: deps.log },
   ]);
 });
 
@@ -394,12 +469,6 @@ test("enrichBatch returns per-model outcomes in input order, failures included",
   ]);
 });
 
-test("enrichBatch with an empty list makes no calls", async () => {
-  const { deps, calls } = makeEnrichDeps();
-  assert.deepEqual(await enrichBatch(deps, [], undefined, 2), []);
-  assert.deepEqual(calls, []);
-});
-
 test("enrichBatch treats an invalid maxParallel as sequential", async () => {
   const { deps, calls } = makeEnrichDeps();
   await enrichBatch(deps, ["A-1B", "B-1B"], undefined, 0);
@@ -407,4 +476,11 @@ test("enrichBatch treats an invalid maxParallel as sequential", async () => {
     "discover", "load:A-1B", "refresh", "unload:A-1B",
     "discover", "load:B-1B", "refresh", "unload:B-1B",
   ]);
+});
+
+test("enrichBatch with an empty list makes no calls", async () => {
+  const { deps, calls } = makeEnrichDeps({ entries: [] });
+  const outcomes = await enrichBatch(deps, [], undefined, 1);
+  assert.deepEqual(outcomes, []);
+  assert.deepEqual(calls, []);
 });

@@ -12,3 +12,6 @@ changed, the parser should handle it or `docs/how-it-works.md` should change.
 
 - `models-live.json` — captured 2026-12-21, 5 models (loaded + unloaded,
   effort-reporting and non-reporting upstreams).
+- `radiance-models.json` — captured 2026-12-24 from a live Radiance instance
+  with `curl -s -H "Authorization: Bearer $RADIANCE_API_KEY" http://127.0.0.1:8181/v1/models`
+  (one resident model with capabilities/reasoning efforts and image input).

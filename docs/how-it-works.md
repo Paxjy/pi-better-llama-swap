@@ -17,7 +17,7 @@ pi starts
             └─ failure → restore the sidecar cache (if any), else empty list
             └─ pi.registerProvider(name, { baseUrl: {root}/v1, models, refreshModels })
 
-pi refreshes models (or /model, or /llama-swap-refresh)
+pi refreshes models (or /model, or /harbor-refresh)
   └─ refreshModels: GET /v1/models  (never POSTs)
        └─ each entry → contextWindow + reasoning + thinkingLevelMap
 
@@ -64,12 +64,19 @@ session_start
 
 ## Radiance instances
 
-An instance with `kind: "radiance"` uses a separate, read-only discovery
-path (`src/radiance.ts`) instead of the llama-swap parsers. Radiance never
-uses llama-swap's bare-entry state, enrichment, load consent, approval
-hold, or disk-catalog cache. Reported capabilities are mapped; if a cold
-response omits them, context/max-token fallbacks and `reasoning: false`
-are used without loading the model:
+An instance with `kind: "radiance"` uses a separate parser (`src/radiance.ts`)
+instead of the llama-swap parsers. Discovery is read-only `GET /v1/models`,
+but Radiance shares the consent-gated enrichment flow: bare entries queue
+for a load offer (`POST /admin/models/{id}/load` → refresh → admin unload),
+exactly like llama-swap's chat-probe cycle. The differences are in the
+descriptor: no approval hold, no restart detection, and capabilities-only
+cache fill. It keeps a last-good disk cache like llama-swap (the
+`radianceProviders` section of the same sidecar file, gated by
+`persistCache`): a cold response that omits `capabilities` reuses the
+cached capabilities for the same ID while keeping the live
+`max_model_len`. Reported capabilities are mapped; if a cold response
+omits them and no cache entry exists, context/max-token fallbacks and
+`reasoning: false` are used without loading the model:
 
 - `GET {baseUrl}/v1/models` sends the configured API key as a bearer credential
   when present; the key is never logged. It maps `max_model_len` to `contextWindow`,
@@ -81,13 +88,17 @@ are used without loading the model:
   `RADIANCE_MAX_TOKENS` / the `radiance` section's `maxTokens`); the
   global llama-swap fallback does not apply.
 - Live metadata always applies immediately. A failed refresh serves the
-  last good in-memory catalog and notifies; nothing is written to the
-  sidecar cache.
+  last good catalog (in-memory, or the persisted snapshot on a fresh
+  process) and notifies; successful discoveries update the sidecar cache.
 - `/radiance-setup` prompts for a base URL, probes `GET /v1/models`, and
   writes it to the `"radiance"` section of `settings.json`.
 
 The first chat request to a cold Radiance model loads it (`preload:
-false`); the extension does not load Radiance models for enrichment. Explicit
+false`). The extension can also load one on demand — consent-gated, via
+`POST /admin/models/{id}/load` — when a newly detected model reports no
+capabilities: load → re-discover → admin-unload, so the capabilities it
+learned stay available without pinning GPU/RAM. `/radiance-load` re-offers
+still-bare models on demand. Explicit
 `/radiance-unload` and model-change confirmation can unload one through
 `POST {root}/admin/models/{modelId}/unload` (200 or 202), after asking the
 user; discovery itself never does so.
@@ -319,7 +330,7 @@ processes.
 |---|---|---|---|
 | New ID, bare | New model | One batched load prompt on `session_start` (asked once ever per ID) | Only if you say yes |
 | New ID, already enriched | New model | Silent — appears in `/model` | Never |
-| Known ID, signature changed (enriched in both) | Metadata mismatch | Approval hold: cached metadata served until you confirm the switch on `session_start` (or `/llama-swap-refresh`) | Never |
+| Known ID, signature changed (enriched in both) | Metadata mismatch | Approval hold: cached metadata served until you confirm the switch on `session_start` (or `/harbor-refresh`) | Never |
 | Known ID, signature changed, later refresh | Effort/context change | Notify (old → new), live values applied | Never |
 | All previously-enriched IDs bare now, same ID set | Likely llama-swap restart | One restart notice; no load prompt; cached context/efforts retained | Never |
 | Known ID, entry bare (others still enriched) | Bare | No prompt on startup; cached metadata retained; `/llama-swap-load` offers it on demand | Only if you say yes |
@@ -415,7 +426,7 @@ any `models.json` override. The prompt was still worth it for the
 context size only if Strata happens to report one.
 
 **2.6 New ID discovered mid-session.** You run `/model` or
-`/llama-swap-refresh` and a new ID appears: it is registered immediately
+`/harbor-refresh` and a new ID appears: it is registered immediately
 with fallbacks, but **no prompt fires** — prompts only run on
 `session_start`. It stays pending until the next `session_start`, and if
 the ID disappears before then, the pending entry is pruned silently.
@@ -526,7 +537,7 @@ bare models offered again.
 
 ### 6. Explicit commands
 
-**6.1 `/llama-swap-refresh`.** Rediscover + re-register every instance;
+**6.1 `/harbor-refresh`.** Rediscover + re-register every instance of every kind;
 drains pending change notifications; reports counts or errors. Never
 prompts for new IDs (see 2.6).
 
@@ -587,11 +598,18 @@ The unload still requires a separate yes; discovery never unloads anything.
 | `src/config.ts` | Config file + env loading, validation, precedence |
 | `src/discover.ts` | `GET /v1/models`: fetch, timeout, defensive parsing |
 | `src/radiance.ts` | Separate Radiance `GET /v1/models` parser and pi mapping (pi-free) |
+| `src/providers.ts` | Kind-behavior descriptor table (load offer, hold, network facts, config defaults) — parsers stay separate per kind |
+| `src/http.ts` | Shared fetch plumbing (signal+timeout combination, abort/cause classification, `GET /v1/models` envelope transport) |
+| `src/guards.ts` | Shared type guards for untrusted JSON (`isRecord`, `uniqueStrings`) |
+| `src/thinking.ts` | Shared thinkingLevelMap builder (per-kind `off` disabling-value parameterization) |
 | `src/welcome.ts` | Pure first-start welcome menu labels and choice parsing |
 | `src/load.ts` | Consent-gated load, provider-specific unload routes, and local-target filtering |
 | `src/enrich.ts` | Load/unload sequencing: keep-loaded decision, unload-in-finally (pi-free, injected deps) |
-| `src/efforts.ts` | Effort extraction + `thinkingLevelMap` construction (pure) |
+| `src/efforts.ts` | Effort extraction + llama-swap `thinkingLevelMap` construction (pure) |
+| `src/finalize.ts` | Shared finalize pipeline (exclude, dedup, mapping, sort) for both kinds |
 | `src/models.ts` | llama-swap entry → pi model mapping (pure) |
+| `src/setup.ts` | Setup/asked-ids state file + guarded settings URL write |
+| `src/notify.ts` | Pure outcome-notice wording |
 | `src/cache.ts` | Persistent last-good catalog sidecar, bare-entry metadata merge (pi-free, atomic writes) |
 | `src/register.ts` | pi-facing: config → `pi.registerProvider` calls |
 | `extensions/index.ts` | Extension entry: factory, commands, `session_start`, `model_select` |

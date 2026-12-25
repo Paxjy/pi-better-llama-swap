@@ -17,34 +17,13 @@
  */
 
 import { buildThinkingLevelMap, extractEfforts } from "./efforts.ts";
-import type { LlamaSwapModelEntry, PiThinkingLevel } from "./types.ts";
-
-/**
- * Structural mirror of pi's `ProviderChatModelConfig` (the element type
- * `refreshModels` returns). Pi fills `api`, `provider`, and `baseUrl` from
- * the registration, so they are deliberately absent here. See AGENTS.md
- * "Pi API decisions".
- */
-export interface PiModelConfig {
-  id: string;
-  name: string;
-  input: Array<"text" | "image">;
-  cost: { input: number; output: number; cacheRead: number; cacheWrite: number };
-  reasoning: boolean;
-  thinkingLevelMap?: Partial<Record<PiThinkingLevel, string | null>>;
-  contextWindow: number;
-  maxTokens: number;
-}
+import type { LlamaSwapModelEntry, PiModelConfig } from "./types.ts";
+import { finalizePiModels } from "./finalize.ts";
+import { isRecord } from "./guards.ts";
 
 export interface ToPiModelOptions {
   contextWindowFallback: number;
   maxTokensFallback: number;
-}
-
-type RawRecord = Record<string, unknown>;
-
-function isRecord(value: unknown): value is RawRecord {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function positiveNumber(value: unknown): number | undefined {
@@ -137,24 +116,5 @@ export function toPiModels(
   entries: LlamaSwapModelEntry[],
   options: ToPiModelOptions & { excludePattern: string },
 ): PiModelConfig[] {
-  let exclude: RegExp | undefined;
-  if (options.excludePattern) {
-    try {
-      exclude = new RegExp(options.excludePattern, "i");
-    } catch {
-      exclude = undefined;
-    }
-  }
-  // A duplicate id (should not happen from a well-behaved server) keeps
-  // only its first occurrence, so /model never shows the same model twice.
-  const seen = new Set<string>();
-  return entries
-    .filter((entry) => !exclude || !exclude.test(entry.id))
-    .filter((entry) => {
-      if (seen.has(entry.id)) return false;
-      seen.add(entry.id);
-      return true;
-    })
-    .map((entry) => toPiModel(entry, options))
-    .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  return finalizePiModels(entries, options.excludePattern, (entry) => toPiModel(entry, options));
 }

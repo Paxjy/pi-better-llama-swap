@@ -12,7 +12,13 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { loadModel, localUnloadTargets, unloadModel } from "../src/load.ts";
+import {
+  loadModel,
+  loadRadianceModel,
+  localUnloadTargets,
+  resolveUnloadTarget,
+  unloadModel,
+} from "../src/load.ts";
 
 interface CapturedCall {
   url: string;
@@ -57,6 +63,14 @@ test("loadModel reports http/network reasons and never throws", async () => {
     { ok: true },
   );
   assert.deepEqual(
+    await loadModel({ baseUrl: "http://x", apiKey: "k", modelId: "m", fetchImpl: async () => new Response("{}", { status: 201 }) }),
+    { ok: true },
+  );
+  assert.deepEqual(
+    await loadModel({ baseUrl: "http://x", apiKey: "k", modelId: "m", fetchImpl: async () => new Response("no", { status: 300 }) }),
+    { ok: false, reason: "http", status: 300 },
+  );
+  assert.deepEqual(
     await loadModel({ baseUrl: "http://x", apiKey: "k", modelId: "m", fetchImpl: async () => new Response("no", { status: 500 }) }),
     { ok: false, reason: "http", status: 500 },
   );
@@ -73,28 +87,13 @@ test("loadModel reports http/network reasons and never throws", async () => {
   );
 });
 
-test("loadModel reports aborted when the caller signal fires", async () => {
-  const controller = new AbortController();
-  controller.abort();
-  const result = await loadModel({
-    baseUrl: "http://x",
-    apiKey: "k",
-    modelId: "m",
-    signal: controller.signal,
-    fetchImpl: async (_url, init) => {
-      if (init?.signal?.aborted) throw new DOMException("The operation was aborted.", "AbortError");
-      return new Response("{}", { status: 200 });
-    },
-  });
-  assert.deepEqual(result, { ok: false, reason: "aborted" });
-});
-
 test("unloadModel POSTs to /api/models/unload/{modelId}", async () => {
   const { calls, fetchImpl } = recordingFetch(() => new Response("{}", { status: 200 }));
   const result = await unloadModel({
     baseUrl: "http://localhost:8080",
     apiKey: "k",
     modelId: "some/model id",
+    kind: "llama-swap",
     fetchImpl,
   });
   assert.deepEqual(result, { ok: true });
@@ -137,95 +136,13 @@ test("unloadModel uses Radiance's admin route and preserves auth/no-body behavio
   assert.equal((calls[0].init.headers as Record<string, string>).Authorization, "Bearer radiance-secret");
 });
 
-test("loadModel enforces the timeout and reports it distinctly", async () => {
-  const result = await loadModel({
-    baseUrl: "http://x",
-    apiKey: "k",
-    modelId: "m",
-    timeoutMs: 10,
-    // Ref'd watchdog: on Node 22.19 AbortSignal.timeout's timer is
-    // unref'd and the test runner would cancel the pending promise
-    // before the timeout fires.
-    fetchImpl: (_url, init) =>
-      new Promise<Response>((_resolve, reject) => {
-        const watchdog = setTimeout(
-          () => reject(new Error("test watchdog: timeout did not fire")),
-          200,
-        );
-        init?.signal?.addEventListener(
-          "abort",
-          () => {
-            clearTimeout(watchdog);
-            reject(new DOMException("The operation was aborted.", "AbortError"));
-          },
-          { once: true },
-        );
-      }),
-  });
-  assert.deepEqual(result, { ok: false, reason: "timeout" });
-});
-
-test("loadModel treats 201 as success and 300 as failure", async () => {
-  assert.deepEqual(
-    await loadModel({ baseUrl: "http://x", apiKey: "k", modelId: "m", fetchImpl: async () => new Response("{}", { status: 201 }) }),
-    { ok: true },
-  );
-  assert.deepEqual(
-    await loadModel({ baseUrl: "http://x", apiKey: "k", modelId: "m", fetchImpl: async () => new Response("{}", { status: 300 }) }),
-    { ok: false, reason: "http", status: 300 },
-  );
-});
-
-test("unloadModel enforces the timeout and reports it distinctly", async () => {
-  const result = await unloadModel({
-    baseUrl: "http://x",
-    apiKey: "k",
-    modelId: "m",
-    timeoutMs: 10,
-    // Ref'd watchdog: on Node 22.19 AbortSignal.timeout's timer is
-    // unref'd and the test runner would cancel the pending promise
-    // before the timeout fires.
-    fetchImpl: (_url, init) =>
-      new Promise<Response>((_resolve, reject) => {
-        const watchdog = setTimeout(
-          () => reject(new Error("test watchdog: timeout did not fire")),
-          200,
-        );
-        init?.signal?.addEventListener(
-          "abort",
-          () => {
-            clearTimeout(watchdog);
-            reject(new DOMException("The operation was aborted.", "AbortError"));
-          },
-          { once: true },
-        );
-      }),
-  });
-  assert.deepEqual(result, { ok: false, reason: "timeout" });
-});
-
-test("unloadModel reports aborted when the caller signal fires", async () => {
-  const controller = new AbortController();
-  controller.abort();
-  const result = await unloadModel({
-    baseUrl: "http://x",
-    apiKey: "k",
-    modelId: "m",
-    signal: controller.signal,
-    fetchImpl: async (_url, init) => {
-      if (init?.signal?.aborted) throw new DOMException("The operation was aborted.", "AbortError");
-      return new Response("{}", { status: 200 });
-    },
-  });
-  assert.deepEqual(result, { ok: false, reason: "aborted" });
-});
-
 test("unloadModel strips trailing slashes and sends no body", async () => {
   const { calls, fetchImpl } = recordingFetch(() => new Response(null, { status: 204 }));
   const result = await unloadModel({
     baseUrl: "http://localhost:8080///",
     apiKey: "k",
     modelId: "m",
+    kind: "llama-swap",
     fetchImpl,
   });
   assert.deepEqual(result, { ok: true });
@@ -248,6 +165,7 @@ test("load and unload fall back safely for invalid timeout values", async () => 
       baseUrl: "http://x",
       apiKey: "k",
       modelId: "m",
+      kind: "llama-swap",
       timeoutMs,
       fetchImpl: async () => new Response(null, { status: 204 }),
     });
@@ -269,6 +187,7 @@ test("load and unload logs never include the apiKey or payload", async () => {
     baseUrl: "http://x",
     apiKey: "super-secret-key",
     modelId: "m",
+    kind: "llama-swap",
     fetchImpl: async () => new Response("no", { status: 404 }),
     log,
   });
@@ -279,13 +198,129 @@ test("load and unload logs never include the apiKey or payload", async () => {
   }
 });
 
+test("resolveUnloadTarget falls back to the current model and rejects non-local targets", () => {
+  const providers = [
+    { provider: "llama-swap", kind: "llama-swap" as const, modelIds: ["local-a"] },
+    { provider: "radiance", kind: "radiance" as const, modelIds: ["local-a", "local-b"] },
+  ];
+  // Explicit ID, provider-specific kind.
+  assert.deepEqual(resolveUnloadTarget("local-b", undefined, providers, "radiance"), {
+    ok: true,
+    target: { provider: "radiance", kind: "radiance", modelId: "local-b" },
+  });
+  // No ID: current model, filtered by its provider and the command kind.
+  assert.deepEqual(
+    resolveUnloadTarget("", { id: "local-a", provider: "radiance" }, providers, "radiance"),
+    { ok: true, target: { provider: "radiance", kind: "radiance", modelId: "local-a" } },
+  );
+  assert.deepEqual(
+    resolveUnloadTarget("", { id: "local-a", provider: "cloud" }, providers, "radiance"),
+    { ok: false, reason: "not-local" },
+  );
+  assert.deepEqual(resolveUnloadTarget("", undefined, providers, "llama-swap"), {
+    ok: false,
+    reason: "no-current-model",
+  });
+  // Same ID on two providers of the same kind is ambiguous.
+  const duplicated = [
+    { provider: "a", kind: "llama-swap" as const, modelIds: ["dup"] },
+    { provider: "b", kind: "llama-swap" as const, modelIds: ["dup"] },
+  ];
+  assert.deepEqual(resolveUnloadTarget("dup", undefined, duplicated, "llama-swap"), {
+    ok: false,
+    reason: "ambiguous",
+  });
+});
+
+test("loadRadianceModel POSTs to /admin/models/{modelId}/load with auth and no body", async () => {
+  const { calls, fetchImpl } = recordingFetch(() => new Response(null, { status: 200 }));
+  const result = await loadRadianceModel({
+    baseUrl: "http://localhost:8181/",
+    apiKey: "radiance-secret",
+    modelId: "Muse/Glimmer 1",
+    fetchImpl,
+  });
+  assert.deepEqual(result, { ok: true });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, "http://localhost:8181/admin/models/Muse%2FGlimmer%201/load");
+  assert.equal(calls[0].init.method, "POST");
+  assert.equal(calls[0].init.body, undefined);
+  assert.equal((calls[0].init.headers as Record<string, string>).Authorization, "Bearer radiance-secret");
+});
+
+test("load/unload entry points share the timeout/abort/HTTP failure distinction", async () => {
+  // All three entry points share requestSignals/failureReason, so one
+  // parametrized pass covers the distinction for each.
+  const entryPoints: Array<{
+    name: string;
+    call: (extra: Record<string, unknown>) => Promise<import("../src/load.ts").LoadResult>;
+  }> = [
+    {
+      name: "loadModel",
+      call: (extra) => loadModel({ baseUrl: "http://x", apiKey: "k", modelId: "m", ...extra } as Parameters<typeof loadModel>[0]),
+    },
+    {
+      name: "unloadModel",
+      call: (extra) => unloadModel({ baseUrl: "http://x", apiKey: "k", modelId: "m", kind: "llama-swap", ...extra } as Parameters<typeof unloadModel>[0]),
+    },
+    {
+      name: "loadRadianceModel",
+      call: (extra) => loadRadianceModel({ baseUrl: "http://x", apiKey: "k", modelId: "m", ...extra } as Parameters<typeof loadRadianceModel>[0]),
+    },
+  ];
+  for (const { name, call } of entryPoints) {
+    assert.deepEqual(
+      await call({ fetchImpl: async () => new Response("no", { status: 503 }) }),
+      { ok: false, reason: "http", status: 503 },
+      `${name}: http`,
+    );
+    const controller = new AbortController();
+    controller.abort();
+    assert.deepEqual(
+      await call({
+        signal: controller.signal,
+        fetchImpl: async (_url: unknown, init?: RequestInit) => {
+          if (init?.signal?.aborted) throw new DOMException("The operation was aborted.", "AbortError");
+          return new Response(null, { status: 200 });
+        },
+      }),
+      { ok: false, reason: "aborted" },
+      `${name}: aborted`,
+    );
+    assert.deepEqual(
+      await call({
+        timeoutMs: 10,
+        fetchImpl: (_url: unknown, init?: RequestInit) =>
+          new Promise<Response>((_resolve, reject) => {
+            const watchdog = setTimeout(() => reject(new Error("test watchdog: timeout did not fire")), 200);
+            init?.signal?.addEventListener("abort", () => {
+              clearTimeout(watchdog);
+              reject(new DOMException("The operation was aborted.", "AbortError"));
+            }, { once: true });
+          }),
+      }),
+      { ok: false, reason: "timeout" },
+      `${name}: timeout`,
+    );
+  }
+});
+
+test("unloadModel keeps dot-only model IDs inside one path segment", async () => {
+  const { calls, fetchImpl } = recordingFetch(() => new Response(null, { status: 204 }));
+  assert.deepEqual(
+    await unloadModel({ baseUrl: "http://x", apiKey: "k", modelId: "..", kind: "radiance", fetchImpl }),
+    { ok: true },
+  );
+  assert.equal(calls[0].url, "http://x/admin/models/%2E%2E/unload");
+});
+
 test("unloadModel reports http/network reasons and never throws", async () => {
   assert.deepEqual(
-    await unloadModel({ baseUrl: "http://x", apiKey: "k", modelId: "m", fetchImpl: async () => new Response("{}", { status: 200 }) }),
+    await unloadModel({ baseUrl: "http://x", apiKey: "k", modelId: "m", kind: "llama-swap", fetchImpl: async () => new Response("{}", { status: 200 }) }),
     { ok: true },
   );
   assert.deepEqual(
-    await unloadModel({ baseUrl: "http://x", apiKey: "k", modelId: "m", fetchImpl: async () => new Response("no", { status: 404 }) }),
+    await unloadModel({ baseUrl: "http://x", apiKey: "k", modelId: "m", kind: "llama-swap", fetchImpl: async () => new Response("no", { status: 404 }) }),
     { ok: false, reason: "http", status: 404 },
   );
   assert.deepEqual(
@@ -293,6 +328,7 @@ test("unloadModel reports http/network reasons and never throws", async () => {
       baseUrl: "http://x",
       apiKey: "k",
       modelId: "m",
+      kind: "llama-swap",
       fetchImpl: async () => {
         throw new Error("boom");
       },

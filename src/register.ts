@@ -23,15 +23,26 @@
 import type { ExtensionAPI, ProviderConfig } from "@earendil-works/pi-coding-agent";
 import {
   loadCacheSnapshot,
+  loadRadianceCacheSnapshot,
   mergeBareEntriesWithSnapshot,
+  mergeBareRadianceEntriesWithSnapshot,
   saveCacheSnapshot,
+  saveRadianceCacheSnapshot,
   type CacheSnapshot,
+  type RadianceCacheSnapshot,
 } from "./cache.ts";
 import { discoverModelsDetailed } from "./discover.ts";
-import { isEnrichedEntry, toPiModels, type PiModelConfig } from "./models.ts";
-import { discoverRadianceModelsDetailed, toRadiancePiModels } from "./radiance.ts";
+import { isEnrichedEntry, toPiModels } from "./models.ts";
+import type { PiModelConfig } from "./types.ts";
+import {
+  discoverRadianceModelsDetailed,
+  isEnrichedRadianceEntry,
+  toRadiancePiModels,
+  type RadianceModelEntry,
+} from "./radiance.ts";
 import { pruneAskedIds } from "./setup.ts";
-import type { InstanceConfig, LlamaSwapModelEntry, ResolvedConfig } from "./types.ts";
+import { PROVIDER_KINDS } from "./providers.ts";
+import type { InstanceConfig, InstanceKind, LlamaSwapModelEntry, ResolvedConfig } from "./types.ts";
 
 /** Last-refresh outcome for one instance, for session_start/command reporting. */
 export interface RefreshState {
@@ -64,7 +75,7 @@ export interface RefreshOutcome {
 
 export interface RefreshOptions {
   /** Bypass the approval hold and apply live discovery. Used by
-   * `/llama-swap-refresh` and enrichment loads — explicit user actions. */
+   * `/harbor-refresh` and enrichment loads — explicit user actions. */
   forceLive?: boolean;
 }
 
@@ -92,11 +103,10 @@ export interface InstanceState extends RefreshState {
   seededFromCache: boolean;
   /** True once the on-disk cache was consulted this process. */
   cacheLoaded: boolean;
-  /** The persisted snapshot this process seeded from, if any. */
-  persistedSnapshot: CacheSnapshot | null;
   /** Last known raw catalog, including enriched entries retained when a
-   *  later live response is bare. */
-  lastGoodSnapshot: CacheSnapshot | null;
+   *  later live response is bare. Entry shapes are kind-specific; the
+   *  refresh adapter casts through its own merge/load functions. */
+  lastGoodSnapshot: { discoveredAt: number; entries: readonly unknown[] } | null;
   /** IDs enriched in the persisted snapshot. Never re-queued for a load
    *  offer: their bare-ness now is the restart/unknown case (notify-only),
    *  and later in-process refreshes must not resurrect the prompt the
@@ -139,9 +149,9 @@ export interface ProvidersHandle {
 
 /** First occurrence per ID — `toPiModels` keeps the first, so every
  *  enrichment derivation must agree with it. */
-function firstEntriesById(entries: readonly LlamaSwapModelEntry[]): LlamaSwapModelEntry[] {
+function firstEntriesById<E extends { id: string }>(entries: readonly E[]): E[] {
   const seen = new Set<string>();
-  const first: LlamaSwapModelEntry[] = [];
+  const first: E[] = [];
   for (const entry of entries) {
     if (seen.has(entry.id)) continue;
     seen.add(entry.id);
@@ -181,6 +191,34 @@ function signaturesEqual(a: EffortSignature, b: EffortSignature): boolean {
     a.efforts.length === b.efforts.length &&
     a.efforts.every((effort, index) => effort === b.efforts[index])
   );
+}
+
+/** Effort/context signature diffs against the previous baseline. The
+ * `include` guard encodes each kind's rule for what counts as a change:
+ * llama-swap requires the model to be enriched in both snapshots, while
+ * Radiance diffs every previously-seen model. */
+function signatureChanges(
+  state: InstanceState,
+  models: readonly PiModelConfig[],
+  include: (model: PiModelConfig) => boolean,
+): EffortChange[] {
+  const changes: EffortChange[] = [];
+  for (const model of models) {
+    if (!include(model)) continue;
+    const oldSignature = state.previousSignatures.get(model.id);
+    if (!oldSignature) continue;
+    const newSignature = signature(model);
+    if (!signaturesEqual(oldSignature, newSignature)) {
+      changes.push({
+        id: model.id,
+        oldEfforts: oldSignature.efforts,
+        newEfforts: newSignature.efforts,
+        oldContextWindow: oldSignature.contextWindow,
+        newContextWindow: newSignature.contextWindow,
+      });
+    }
+  }
+  return changes;
 }
 
 function errorMessage(error: unknown): string {
@@ -224,8 +262,7 @@ export async function registerProviders(
     state.snapshotEnrichedIds = new Set(state.previousEnrichedIds);
     state.models = snapshotModels;
     state.lastModelCount = snapshotModels.length;
-    state.persistedSnapshot = snapshot;
-    state.lastGoodSnapshot = snapshot;
+    state.lastGoodSnapshot = { discoveredAt: snapshot.discoveredAt, entries: snapshot.entries };
     state.seededFromCache = true;
     state.servedFromCache = true;
     state.cacheAgeMs = Math.max(0, Date.now() - snapshot.discoveredAt);
@@ -238,6 +275,39 @@ export async function registerProviders(
     const snapshot = loadCacheSnapshot(config.cacheFile, state.instance.baseUrl);
     if (!snapshot) return;
     seedFromSnapshot(state, snapshot);
+    if (state.models.length === 0) state.servedFromCache = false;
+  }
+
+  function toRadiancePiModelsFor(state: InstanceState, entries: readonly RadianceModelEntry[]): PiModelConfig[] {
+    return toRadiancePiModels([...entries], {
+      contextWindowFallback: config.contextWindowFallback,
+      maxTokensFallback: state.instance.maxTokens ?? PROVIDER_KINDS.radiance.defaultMaxTokens,
+      excludePattern: "",
+    });
+  }
+
+  /** Seed the Radiance diffing baseline from a persisted snapshot, so a
+   * live refresh diffs against the previous session's catalog. */
+  function seedRadianceFromSnapshot(state: InstanceState, snapshot: RadianceCacheSnapshot): void {
+    const snapshotModels = toRadiancePiModelsFor(state, snapshot.entries);
+    state.previousIds = new Set(snapshotModels.map((model) => model.id));
+    state.previousSignatures = new Map(snapshotModels.map((model) => [model.id, signature(model)]));
+    state.previousEnrichedIds = new Set(state.previousIds);
+    state.models = snapshotModels;
+    state.lastModelCount = snapshotModels.length;
+    state.lastGoodSnapshot = snapshot;
+    state.seededFromCache = true;
+    state.servedFromCache = true;
+    state.cacheAgeMs = Math.max(0, Date.now() - snapshot.discoveredAt);
+  }
+
+  /** Consult the on-disk Radiance cache once per process. */
+  function tryRestoreRadianceCache(state: InstanceState): void {
+    if (state.cacheLoaded || !config.persistCache) return;
+    state.cacheLoaded = true;
+    const snapshot = loadRadianceCacheSnapshot(config.cacheFile, state.instance.baseUrl);
+    if (!snapshot) return;
+    seedRadianceFromSnapshot(state, snapshot);
     if (state.models.length === 0) state.servedFromCache = false;
   }
 
@@ -266,10 +336,15 @@ export async function registerProviders(
       // true) refreshes live afterwards. On a fresh process with no in-memory
       // catalog, fall back to the persisted last-good snapshot.
       if (!context.allowNetwork) {
-        // Radiance has no disk catalog cache: the in-memory last successful
-        // discovery is the only restore source. Missing capabilities use
-        // fallbacks without a load.
-        if (state.instance.kind === "llama-swap" && state.models.length === 0) tryRestoreCache(state);
+        // On a fresh process with no in-memory catalog, fall back to the
+        // persisted last-good snapshot (both kinds).
+        if (state.models.length === 0) {
+          switch (PROVIDER_KINDS[state.instance.kind].cacheSection) {
+            case "providers": tryRestoreCache(state); break;
+            case "radianceProviders": tryRestoreRadianceCache(state); break;
+            default: break;
+          }
+        }
         return state.models;
       }
       try {
@@ -298,268 +373,25 @@ export async function registerProviders(
     });
   }
 
-  async function performRefresh(
+  /** Shared tail of a successful refresh for both kinds: record the new
+   * baseline, queue pending changes (unless this was an explicit
+   * force-live refresh), then register when asked. Kind-specific state
+   * (previousEnrichedIds, cache persistence, hold reset) is set by the
+   * caller before invoking this. */
+  function finishSuccessfulRefresh(
     state: InstanceState,
-    signal: AbortSignal | undefined,
+    models: PiModelConfig[],
     register: boolean,
+    changes: EffortChange[],
+    newIds: string[],
     options: RefreshOptions = {},
-  ): Promise<RefreshOutcome> {
-    // Radiance is a separate kind: no llama-swap bare queue, approval
-    // hold, restart detection, or disk-catalog merge. Missing capabilities
-    // use fallbacks; discovery never loads a model to fill them.
-    if (state.instance.kind === "radiance") {
-      return performRadianceRefresh(state, signal, register, options);
-    }
-    return performLlamaSwapRefresh(state, signal, register, options);
-  }
-
-  async function performRadianceRefresh(
-    state: InstanceState,
-    signal: AbortSignal | undefined,
-    register: boolean,
-    _options: RefreshOptions = {},
-  ): Promise<RefreshOutcome> {
-    const result = await discoverRadianceModelsDetailed({
-      baseUrl: state.instance.baseUrl,
-      apiKey: state.instance.apiKey,
-      signal,
-      timeoutMs: config.fetchTimeoutMs,
-      log: debugLog,
-    });
-    if (result.error !== null) {
-      state.lastError = result.error;
-      return {
-        instance: state.instance,
-        models: [],
-        newIds: [],
-        changes: [],
-        error: result.error,
-        aborted: result.aborted,
-        registered: false,
-        held: false,
-        mismatchPending: false,
-      };
-    }
-
-    const models = toRadiancePiModels(result.entries, {
-      contextWindowFallback: config.contextWindowFallback,
-      maxTokensFallback: state.instance.maxTokens ?? 16_384,
-      excludePattern: config.excludePattern,
-    });
-    const currentIds = new Set(models.map((model) => model.id));
-    const changes: EffortChange[] = [];
-    if (state.hasBaseline) {
-      for (const model of models) {
-        const oldSignature = state.previousSignatures.get(model.id);
-        if (!oldSignature) continue;
-        const newSignature = signature(model);
-        if (!signaturesEqual(oldSignature, newSignature)) {
-          changes.push({
-            id: model.id,
-            oldEfforts: oldSignature.efforts,
-            newEfforts: newSignature.efforts,
-            oldContextWindow: oldSignature.contextWindow,
-            newContextWindow: newSignature.contextWindow,
-          });
-        }
-      }
-    }
-    state.previousIds = currentIds;
-    state.previousSignatures = new Map(models.map((model) => [model.id, signature(model)]));
-    state.previousEnrichedIds = new Set(currentIds);
-    state.hasBaseline = true;
-    state.models = models;
-    state.lastError = null;
-    state.lastModelCount = models.length;
-    state.servedFromCache = false;
-    state.cacheAgeMs = 0;
-    if (changes.length > 0) state.pendingChanges.push(...changes);
-
-    if (register) {
-      try {
-        registerProvider(state, models);
-      } catch (error) {
-        const message = `Registration failed: ${errorMessage(error)}`;
-        state.lastError = message;
-        return {
-          instance: state.instance,
-          models,
-          newIds: [],
-          changes,
-          error: message,
-          aborted: false,
-          registered: false,
-          held: false,
-          mismatchPending: false,
-        };
-      }
-    }
-    return {
-      instance: state.instance,
-      models,
-      newIds: [],
-      changes,
-      error: null,
-      aborted: false,
-      registered: register,
-      held: false,
-      mismatchPending: false,
-    };
-  }
-
-  async function performLlamaSwapRefresh(
-    state: InstanceState,
-    signal: AbortSignal | undefined,
-    register: boolean,
-    options: RefreshOptions = {},
-  ): Promise<RefreshOutcome> {
-    // Approval hold (case 1): serve the cached catalog without touching
-    // the network until the user approves the metadata change.
-    if (state.holdLive && !options.forceLive) {
-      return {
-        instance: state.instance,
-        models: state.models,
-        newIds: [],
-        changes: [],
-        error: null,
-        aborted: false,
-        registered: false,
-        held: true,
-        mismatchPending: true,
-      };
-    }
-
-    const result = await discoverModelsDetailed({
-      baseUrl: state.instance.baseUrl,
-      signal,
-      timeoutMs: config.fetchTimeoutMs,
-      log: debugLog,
-    });
-    if (result.error !== null) {
-      state.lastError = result.error;
-      // Keep lastModelCount from the last success: /model still serves
-      // that catalog, and the count must not read as "zero models".
-      // On a fresh process with nothing in memory, restore the persisted
-      // last-good snapshot so /model is not empty while llama-swap is down.
-      if (state.models.length === 0) tryRestoreCache(state);
-      return {
-        instance: state.instance,
-        models: [],
-        newIds: [],
-        changes: [],
-        error: result.error,
-        aborted: result.aborted,
-        registered: false,
-        held: state.holdLive,
-        mismatchPending: false,
-      };
-    }
-
-    const liveModels = toPiModelsFor(result.entries);
-    const currentIds = new Set(liveModels.map((model) => model.id));
-    const bareNow = new Set(
-      firstEntriesById(result.entries)
-        .filter((entry) => currentIds.has(entry.id) && !isEnrichedEntry(entry))
-        .map((entry) => entry.id),
-    );
-
-    // First successful refresh: seed the diffing baseline from the
-    // persisted snapshot when one exists, so changes since the last pi
-    // session are detected instead of swallowed as a fresh baseline.
-    if (!state.hasBaseline && !state.seededFromCache && config.persistCache) {
-      state.cacheLoaded = true;
-      const snapshot = loadCacheSnapshot(config.cacheFile, state.instance.baseUrl);
-      if (snapshot) seedFromSnapshot(state, snapshot);
-    }
-    const isLater = state.hasBaseline || state.seededFromCache;
-    const newIds = isLater
-      ? liveModels.filter((model) => !state.previousIds.has(model.id)).map((model) => model.id)
-      : [];
-    const removedIds = isLater
-      ? [...state.previousIds].filter((id) => !currentIds.has(id))
-      : [];
-
-    // Signature diffs only for models enriched in both snapshots: a live
-    // bare entry is "unknown", not "changed" (llama-swap lost its
-    // detection cache); case 2 handles that separately.
-    const changes: EffortChange[] = [];
-    if (isLater) {
-      for (const model of liveModels) {
-        const oldSignature = state.previousSignatures.get(model.id);
-        if (!oldSignature || !state.previousEnrichedIds.has(model.id)) continue;
-        const raw = result.entries.find((entry) => entry.id === model.id);
-        if (!raw || !isEnrichedEntry(raw)) continue;
-        const newSignature = signature(model);
-        if (!signaturesEqual(oldSignature, newSignature)) {
-          changes.push({
-            id: model.id,
-            oldEfforts: oldSignature.efforts,
-            newEfforts: newSignature.efforts,
-            oldContextWindow: oldSignature.contextWindow,
-            newContextWindow: newSignature.contextWindow,
-          });
-        }
-      }
-    }
-
-    // Case 2: same ID set as the snapshot and every previously-enriched
-    // model is bare now — llama-swap likely restarted. Notify only.
-    if (
-      isLater &&
-      newIds.length === 0 &&
-      removedIds.length === 0 &&
-      state.previousEnrichedIds.size > 0 &&
-      [...state.previousEnrichedIds].every((id) => bareNow.has(id))
-    ) {
-      state.pendingRestartNotice = true;
-    }
-
-    const firstWithSnapshot = state.seededFromCache && !state.hasBaseline;
-    // Case 1: metadata mismatch against the persisted snapshot — hold
-    // live discovery and keep serving the cached catalog until the
-    // user approves (session_start confirm or an explicit refresh).
-    if (changes.length > 0 && firstWithSnapshot && !options.forceLive) {
-      state.holdLive = true;
-      state.pendingMismatch = changes;
-      return {
-        instance: state.instance,
-        models: state.models,
-        newIds,
-        changes,
-        error: null,
-        aborted: false,
-        registered: false,
-        held: true,
-        mismatchPending: true,
-      };
-    }
-
-    // A bare live entry means the server has forgotten the metadata, not
-    // that the last known values should be discarded. Use the last good
-    // raw entry for registration/persistence, but keep diffing against the
-    // raw live response above so this remains "unknown", not a signature
-    // change. New bare IDs have no cached enriched entry and keep fallbacks.
-    const catalogEntries = mergeBareEntriesWithSnapshot(result.entries, state.lastGoodSnapshot);
-    const models = toPiModelsFor(catalogEntries);
-    const discoveredAt = Date.now();
-    state.lastGoodSnapshot = { discoveredAt, entries: catalogEntries };
-
-    for (const id of [...state.pendingOfferIds]) {
-      if (!currentIds.has(id)) state.pendingOfferIds.delete(id);
-    }
-    // Queue bare models. On the first refresh with a prior snapshot,
-    // only new bare IDs queue (only-on-change; enriched→bare is the
-    // notify-only restart case, bare-in-both was already offered).
-    // Otherwise every bare model queues — promptedIds gates repeats.
-    for (const entry of result.entries) {
-      if (!currentIds.has(entry.id) || isEnrichedEntry(entry)) continue;
-      if (firstWithSnapshot && !newIds.includes(entry.id)) continue;
-      if (state.snapshotEnrichedIds.has(entry.id)) continue;
-      state.pendingOfferIds.add(entry.id);
-    }
-    state.previousIds = currentIds;
-    state.previousSignatures = new Map(liveModels.map((model) => [model.id, signature(model)]));
-    state.previousEnrichedIds = enrichedVisibleIds(result.entries, currentIds);
+    /** Models the effort signatures are taken from. The llama-swap path
+     * diffs against the raw live catalog, not the cache-merged one, so
+     * bare-then-filled entries stay "unknown" rather than "changed". */
+    signatureModels: readonly PiModelConfig[] = models,
+  ): RefreshOutcome {
+    state.previousIds = new Set(models.map((model) => model.id));
+    state.previousSignatures = new Map(signatureModels.map((model) => [model.id, signature(model)]));
     state.hasBaseline = true;
     state.models = models;
     state.lastError = null;
@@ -567,17 +399,6 @@ export async function registerProviders(
     state.servedFromCache = false;
     state.cacheAgeMs = 0;
     if (changes.length > 0 && !options.forceLive) state.pendingChanges.push(...changes);
-    if (options.forceLive) {
-      state.holdLive = false;
-      state.pendingMismatch = [];
-    }
-    if (config.persistCache) {
-      // Case 4: dropped models leave the cache (and askedIds) with the
-      // live catalog; a successful-but-empty discovery writes empty.
-      pruneAskedIds(config.stateFile, state.instance.baseUrl, currentIds);
-      saveCacheSnapshot(config.cacheFile, state.instance.baseUrl, catalogEntries, discoveredAt);
-    }
-
     if (register) {
       try {
         registerProvider(state, models);
@@ -597,7 +418,6 @@ export async function registerProviders(
         };
       }
     }
-
     return {
       instance: state.instance,
       models,
@@ -609,6 +429,278 @@ export async function registerProviders(
       held: false,
       mismatchPending: false,
     };
+  }
+
+  /** Per-kind refresh adapter: discovery, mapping, enrichment predicate,
+   * bare-entry merge, and cache seeding — plus the policy switches that
+   * used to be encoded as two separate refresh functions. Dispatch is
+   * by kind, never by a policy boolean. */
+  interface RefreshAdapter<E extends { id: string }> {
+    discover: (
+      state: InstanceState,
+      signal: AbortSignal | undefined,
+    ) => Promise<{ entries: readonly E[]; error: string | null; aborted: boolean }>;
+    map: (state: InstanceState, entries: readonly E[]) => PiModelConfig[];
+    isEnriched: (entry: E) => boolean;
+    merge: (
+      entries: readonly E[],
+      lastGood: { discoveredAt: number; entries: readonly unknown[] } | null,
+    ) => E[];
+    loadSnapshot: (state: InstanceState) => { discoveredAt: number; entries: readonly unknown[] } | null;
+    saveSnapshot: (state: InstanceState, entries: readonly E[], discoveredAt: number) => void;
+    seed: (state: InstanceState, snapshot: { discoveredAt: number; entries: readonly unknown[] }) => void;
+    restore: (state: InstanceState) => void;
+    /** Seed the baseline before discovery (Radiance) vs. after (llama-swap). */
+    seedBeforeDiscovery: boolean;
+    /** Signature diffs against raw live models (llama-swap) or the
+     * cache-merged models (Radiance). */
+    signatureBasis: "live" | "merged";
+    /** Only diff models enriched in both snapshots. */
+    requireEnrichedInBoth: boolean;
+    /** Skip re-queuing IDs that were enriched in the persisted snapshot. */
+    bareQueueExcludesSnapshotEnriched: boolean;
+    restartDetection: boolean;
+    pruneAskedIdsOnSuccess: boolean;
+    enrichedIds: (state: InstanceState, entries: readonly E[], currentIds: Set<string>) => Set<string>;
+  }
+
+  const llamaSwapAdapter: RefreshAdapter<LlamaSwapModelEntry> = {
+    discover: async (state, signal) => {
+        const result = await discoverModelsDetailed({
+          baseUrl: state.instance.baseUrl,
+          signal,
+          timeoutMs: config.fetchTimeoutMs,
+          log: debugLog,
+        });
+        return { entries: result.entries, error: result.error, aborted: result.aborted };
+      },
+      map: (_state, entries) => toPiModelsFor(entries),
+      isEnriched: (entry) => isEnrichedEntry(entry),
+      merge: (entries, lastGood) =>
+        mergeBareEntriesWithSnapshot(entries, lastGood ? (lastGood as unknown as CacheSnapshot) : null),
+      loadSnapshot: (state) => loadCacheSnapshot(config.cacheFile, state.instance.baseUrl),
+      saveSnapshot: (state: InstanceState, entries: readonly LlamaSwapModelEntry[], discoveredAt: number) => {
+        saveCacheSnapshot(config.cacheFile, state.instance.baseUrl, entries, discoveredAt);
+      },
+      seed: (state, snapshot) => seedFromSnapshot(state, snapshot as unknown as CacheSnapshot),
+      restore: tryRestoreCache,
+      seedBeforeDiscovery: false,
+      signatureBasis: "live",
+      requireEnrichedInBoth: true,
+      bareQueueExcludesSnapshotEnriched: true,
+      restartDetection: true,
+      pruneAskedIdsOnSuccess: true,
+    enrichedIds: (_state, entries, currentIds) => enrichedVisibleIds(entries, currentIds),
+  };
+
+  const radianceAdapter: RefreshAdapter<RadianceModelEntry> = {
+    discover: async (state, signal) => {
+        const result = await discoverRadianceModelsDetailed({
+          baseUrl: state.instance.baseUrl,
+          apiKey: state.instance.apiKey,
+          signal,
+          timeoutMs: config.fetchTimeoutMs,
+          log: debugLog,
+        });
+        return { entries: result.entries, error: result.error, aborted: result.aborted };
+      },
+      map: (state, entries) => toRadiancePiModelsFor(state, entries),
+      isEnriched: (entry) => isEnrichedRadianceEntry(entry),
+      merge: (entries, lastGood) =>
+        mergeBareRadianceEntriesWithSnapshot(entries, lastGood ? (lastGood as unknown as RadianceCacheSnapshot) : null),
+      loadSnapshot: (state) => loadRadianceCacheSnapshot(config.cacheFile, state.instance.baseUrl),
+      saveSnapshot: (state: InstanceState, entries: readonly RadianceModelEntry[], discoveredAt: number) => {
+        saveRadianceCacheSnapshot(config.cacheFile, state.instance.baseUrl, entries, discoveredAt);
+      },
+      seed: (state, snapshot) => seedRadianceFromSnapshot(state, snapshot as unknown as RadianceCacheSnapshot),
+      restore: tryRestoreRadianceCache,
+      seedBeforeDiscovery: true,
+      signatureBasis: "merged",
+      requireEnrichedInBoth: false,
+      bareQueueExcludesSnapshotEnriched: false,
+      restartDetection: false,
+      pruneAskedIdsOnSuccess: false,
+    enrichedIds: (_state: InstanceState, _entries: readonly RadianceModelEntry[], currentIds: Set<string>) => new Set(currentIds),
+  };
+
+  const REFRESH_ADAPTERS: Record<
+    InstanceKind,
+    RefreshAdapter<LlamaSwapModelEntry> | RefreshAdapter<RadianceModelEntry>
+  > = {
+    "llama-swap": llamaSwapAdapter,
+    radiance: radianceAdapter,
+  };
+
+  async function performRefresh(
+    state: InstanceState,
+    signal: AbortSignal | undefined,
+    register: boolean,
+    options: RefreshOptions = {},
+  ): Promise<RefreshOutcome> {
+    const adapter = REFRESH_ADAPTERS[state.instance.kind] as RefreshAdapter<{ id: string }>;
+    const descriptor = PROVIDER_KINDS[state.instance.kind];
+    const hadBaseline = state.hasBaseline;
+
+    // Approval hold (case 1): serve the cached catalog without touching
+    // the network until the user approves the metadata change.
+    if (descriptor.approvalHold && state.holdLive && !options.forceLive) {
+      return {
+        instance: state.instance,
+        models: state.models,
+        newIds: [],
+        changes: [],
+        error: null,
+        aborted: false,
+        registered: false,
+        held: true,
+        mismatchPending: true,
+      };
+    }
+
+    if (adapter.seedBeforeDiscovery && !state.hasBaseline && !state.cacheLoaded && config.persistCache) {
+      state.cacheLoaded = true;
+      const snapshot = adapter.loadSnapshot(state);
+      if (snapshot) adapter.seed(state, snapshot);
+    }
+
+    const result = await adapter.discover(state, signal);
+    if (result.error !== null) {
+      state.lastError = result.error;
+      // Keep lastModelCount from the last success: /model still serves
+      // that catalog. On a fresh process with nothing in memory, restore
+      // the persisted last-good snapshot so /model is not empty.
+      if (state.models.length === 0) adapter.restore(state);
+      return {
+        instance: state.instance,
+        models: [],
+        newIds: [],
+        changes: [],
+        error: result.error,
+        aborted: result.aborted,
+        registered: false,
+        held: state.holdLive,
+        mismatchPending: false,
+      };
+    }
+
+    const liveModels = adapter.map(state, result.entries);
+    const currentIds = new Set(liveModels.map((model) => model.id));
+    const bareNow = new Set(
+      firstEntriesById(result.entries as readonly { id: string }[])
+        .filter((entry) => currentIds.has(entry.id) && !adapter.isEnriched(entry))
+        .map((entry) => entry.id),
+    );
+
+    // First successful refresh: seed the diffing baseline from the
+    // persisted snapshot when one exists, so changes since the last pi
+    // session are detected instead of swallowed as a fresh baseline.
+    if (!adapter.seedBeforeDiscovery && !state.hasBaseline && !state.seededFromCache && config.persistCache) {
+      state.cacheLoaded = true;
+      const snapshot = adapter.loadSnapshot(state);
+      if (snapshot) adapter.seed(state, snapshot);
+    }
+    const isLater = state.hasBaseline || state.seededFromCache;
+    const newIds = isLater
+      ? liveModels.filter((model) => !state.previousIds.has(model.id)).map((model) => model.id)
+      : [];
+    const removedIds = isLater
+      ? [...state.previousIds].filter((id) => !currentIds.has(id))
+      : [];
+
+    // A bare live entry is "unknown", not "changed" (the server lost its
+    // detection cache); restart detection handles that case separately.
+    const liveChanges = isLater
+      ? signatureChanges(state, liveModels, (model) => {
+          if (!adapter.requireEnrichedInBoth) return true;
+          const raw = (result.entries as readonly { id: string }[]).find((entry) => entry.id === model.id);
+          return state.previousEnrichedIds.has(model.id) && !!raw && adapter.isEnriched(raw);
+        })
+      : [];
+
+    // Case 2 (approval-hold kinds): same ID set as the snapshot and
+    // every previously-enriched model is bare now — likely a restart.
+    // Notify only.
+    if (
+      adapter.restartDetection &&
+      isLater &&
+      newIds.length === 0 &&
+      removedIds.length === 0 &&
+      state.previousEnrichedIds.size > 0 &&
+      [...state.previousEnrichedIds].every((id) => bareNow.has(id))
+    ) {
+      state.pendingRestartNotice = true;
+    }
+
+    // `hadBaseline` is captured before any seeding: Radiance's seed
+    // sets hasBaseline, llama-swap's does not — both mean "this refresh
+    // is the first one with a prior snapshot".
+    const firstWithSnapshot = state.seededFromCache && !hadBaseline;
+    // Case 1: metadata mismatch against the persisted snapshot — hold
+    // live discovery and keep serving the cached catalog until the
+    // user approves (session_start confirm or an explicit refresh).
+    if (descriptor.approvalHold && liveChanges.length > 0 && firstWithSnapshot && !options.forceLive) {
+      state.holdLive = true;
+      state.pendingMismatch = liveChanges;
+      return {
+        instance: state.instance,
+        models: state.models,
+        newIds,
+        changes: liveChanges,
+        error: null,
+        aborted: false,
+        registered: false,
+        held: true,
+        mismatchPending: true,
+      };
+    }
+
+    // A bare live entry means the server has forgotten the metadata,
+    // not that the last known values should be discarded. Use the last
+    // good raw entry for registration/persistence, but keep diffing
+    // against the raw live response above so this remains "unknown",
+    // not a signature change. New bare IDs have no cached enriched
+    // entry and keep fallbacks.
+    const catalogEntries = adapter.merge(result.entries, state.lastGoodSnapshot);
+    const models = adapter.map(state, catalogEntries);
+    const discoveredAt = Date.now();
+    state.lastGoodSnapshot = { discoveredAt, entries: catalogEntries };
+
+    const changes = adapter.signatureBasis === "merged"
+      ? (isLater ? signatureChanges(state, models, () => true) : [])
+      : liveChanges;
+
+    for (const id of [...state.pendingOfferIds]) {
+      if (!currentIds.has(id)) state.pendingOfferIds.delete(id);
+    }
+    // Queue bare models. On the first refresh with a prior snapshot,
+    // only new bare IDs queue (only-on-change; enriched→bare is the
+    // notify-only restart case, bare-in-both was already offered).
+    // Otherwise every bare model queues — promptedIds gates repeats.
+    for (const entry of result.entries as readonly { id: string }[]) {
+      if (!currentIds.has(entry.id) || adapter.isEnriched(entry)) continue;
+      if (firstWithSnapshot && !newIds.includes(entry.id)) continue;
+      if (adapter.bareQueueExcludesSnapshotEnriched && state.snapshotEnrichedIds.has(entry.id)) continue;
+      state.pendingOfferIds.add(entry.id);
+    }
+    state.previousEnrichedIds = adapter.enrichedIds(state, result.entries, currentIds);
+    if (options.forceLive) {
+      state.holdLive = false;
+      state.pendingMismatch = [];
+    }
+    if (config.persistCache) {
+      // Case 4: dropped models leave the cache (and askedIds) with the
+      // live catalog; a successful-but-empty discovery writes empty.
+      if (adapter.pruneAskedIdsOnSuccess) {
+        pruneAskedIds(config.stateFile, state.instance.baseUrl, currentIds);
+      }
+      adapter.saveSnapshot(state, catalogEntries, discoveredAt);
+    }
+    // Baseline bookkeeping is over `liveModels` (raw live), not the
+    // cache-merged `models`, so bare-then-filled entries stay "unknown".
+    return finishSuccessfulRefresh(
+      state, models, register, changes, newIds, options,
+      adapter.signatureBasis === "live" ? liveModels : models,
+    );
   }
 
   for (const instance of config.instances) {
@@ -624,7 +716,6 @@ export async function registerProviders(
       hasBaseline: false,
       seededFromCache: false,
       cacheLoaded: false,
-      persistedSnapshot: null,
       lastGoodSnapshot: null,
       snapshotEnrichedIds: new Set(),
       holdLive: false,
@@ -640,23 +731,10 @@ export async function registerProviders(
     };
     states.set(instance.provider, state);
 
-    let outcome: RefreshOutcome;
     try {
-      outcome = await serializedRefresh(state, undefined, false);
+      await serializedRefresh(state, undefined, false);
     } catch (error) {
-      const message = `Initial discovery failed: ${errorMessage(error)}`;
-      state.lastError = message;
-      outcome = {
-        instance,
-        models: [],
-        newIds: [],
-        changes: [],
-        error: message,
-        aborted: false,
-        registered: false,
-        held: false,
-        mismatchPending: false,
-      };
+      state.lastError = `Initial discovery failed: ${errorMessage(error)}`;
     }
     // Register whatever performRefresh left in state.models: live models,
     // the restored cache snapshot, or [] when neither exists.

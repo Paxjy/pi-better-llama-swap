@@ -23,10 +23,33 @@ import { writeFileSync } from "node:fs";
 
 const infoFile = process.env.STUB_INFO_FILE;
 const requestedPort = Number(process.env.STUB_PORT || 0);
+// STUB_MODE=radiance serves a Radiance-shaped catalog (max_model_len,
+// capabilities on load, state) instead of the llama-swap one. The
+// admin load/unload routes below are shared by both modes.
+const stubMode = process.env.STUB_MODE === "radiance" ? "radiance" : "llama-swap";
 
 let mode = "ok";
 let requests = [];
-let models = defaultModels();
+let models = stubMode === "radiance" ? radianceDefaultModels() : defaultModels();
+
+function radianceDefaultModels() {
+  return [
+    // Cold: no capabilities until first load (admin load adds them).
+    { id: "Radiance-7B", max_model_len: 131072, state: "cold" },
+    {
+      id: "Radiance-Vision-7B",
+      max_model_len: 262144,
+      state: "resident",
+      capabilities: {
+        chat: true,
+        tools: true,
+        reasoning: true,
+        image: true,
+        reasoning_efforts: ["none", "low", "high", "xhigh"],
+      },
+    },
+  ];
+}
 
 function defaultModels() {
   return [
@@ -104,7 +127,7 @@ const server = http.createServer(async (req, res) => {
   }
   if (url.pathname === "/__reset" && req.method === "POST") {
     mode = "ok";
-    models = defaultModels();
+    models = stubMode === "radiance" ? radianceDefaultModels() : defaultModels();
     requests = [];
     return sendJson(res, 200, { ok: true });
   }
@@ -117,6 +140,15 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (url.pathname === "/__set-all-bare" && req.method === "POST") {
+    if (stubMode === "radiance") {
+      // Simulate a Radiance restart: capabilities lost, every model cold.
+      models = models.map((model) => ({
+        id: model.id,
+        ...(model.max_model_len ? { max_model_len: model.max_model_len } : {}),
+        state: "cold",
+      }));
+      return sendJson(res, 200, { ok: true });
+    }
     // Simulate a llama-swap restart: detection cache lost, every model
     // reports only id, meta.llamaswap.type, and status.
     models = models.map((model) => ({
@@ -174,6 +206,38 @@ const server = http.createServer(async (req, res) => {
     if (!model) return sendJson(res, 404, { error: `unknown model ${id}` });
     model.status = { value: "unloaded" };
     res.writeHead(204);
+    return res.end();
+  }
+
+  // Radiance admin load (POST /admin/models/{id}/load → waits, 200).
+  // Loading opens the model: it becomes resident and reports capabilities.
+  if (url.pathname.startsWith("/admin/models/") && url.pathname.endsWith("/load") && req.method === "POST") {
+    const id = decodeURIComponent(url.pathname.slice("/admin/models/".length, -"/load".length));
+    const model = models.find((m) => m.id === id);
+    if (!model) return sendJson(res, 404, { error: `unknown model ${id}` });
+    model.state = "resident";
+    model.capabilities = {
+      ...(model.capabilities ?? {}),
+      chat: true,
+      reasoning: true,
+      image: true,
+      reasoning_efforts: ["none", "low", "high"],
+    };
+    return sendJson(res, 200, { ok: true, model: model.id });
+  }
+
+  // Radiance admin unload (POST /admin/models/{id}/unload → 202).
+  if (url.pathname.startsWith("/admin/models/") && url.pathname.endsWith("/unload") && req.method === "POST") {
+    const id = decodeURIComponent(url.pathname.slice("/admin/models/".length, -"/unload".length));
+    const model = models.find((m) => m.id === id);
+    if (!model) return sendJson(res, 404, { error: `unknown model ${id}` });
+    if (stubMode === "radiance") {
+      // Parked: capabilities persist while unloaded (Radiance behavior).
+      model.state = "cold";
+    } else {
+      model.status = { value: "unloaded" };
+    }
+    res.writeHead(202);
     return res.end();
   }
 

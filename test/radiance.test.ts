@@ -4,6 +4,7 @@ import { test } from "node:test";
 import {
   discoverRadianceModels,
   discoverRadianceModelsDetailed,
+  isEnrichedRadianceEntry,
   parseRadianceEntry,
   toRadiancePiModels,
 } from "../src/radiance.ts";
@@ -150,4 +151,11 @@ test("toRadiancePiModels deduplicates by first occurrence, excludes, and sorts",
   );
   assert.deepEqual(models.map((model) => model.id), ["a", "b"]);
   assert.equal(models.find((model) => model.id === "b")?.contextWindow, 1000);
+});
+test("parseRadianceEntry treats empty or unknown-only capabilities as bare", () => {
+  assert.equal(parseRadianceEntry({ id: "Cold-1B", capabilities: {} })?.capabilities, undefined);
+  assert.equal(parseRadianceEntry({ id: "Cold-1B", capabilities: { unknownField: true } })?.capabilities, undefined);
+  assert.equal(parseRadianceEntry({ id: "Cold-1B", capabilities: { chat: "yes" } })?.capabilities, undefined);
+  assert.equal(isEnrichedRadianceEntry(parseRadianceEntry({ id: "Cold-1B", capabilities: {} })!), false);
+  assert.equal(isEnrichedRadianceEntry(parseRadianceEntry({ id: "Cold-1B", capabilities: { reasoning: true } })!), true);
 });

@@ -1,9 +1,16 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { loadCacheSnapshot, mergeBareEntriesWithSnapshot, saveCacheSnapshot } from "../src/cache.ts";
+import {
+  loadCacheSnapshot,
+  loadRadianceCacheSnapshot,
+  mergeBareEntriesWithSnapshot,
+  mergeBareRadianceEntriesWithSnapshot,
+  saveCacheSnapshot,
+  saveRadianceCacheSnapshot,
+} from "../src/cache.ts";
 import type { LlamaSwapModelEntry } from "../src/types.ts";
 
 function tmpCacheFile(): string {
@@ -145,9 +152,73 @@ test("mergeBareEntriesWithSnapshot preserves first-occurrence duplicate handling
   assert.equal(merged[1].context_length, 32_768);
 });
 
-test("no temp files are left behind after a successful save", () => {
+test("Radiance save then load round-trips and preserves llama-swap snapshots", () => {
   const file = tmpCacheFile();
-  saveCacheSnapshot(file, "http://x:8080", [entry("A")], 1);
-  const raw = JSON.parse(readFileSync(file, "utf8")) as { providers: Record<string, unknown> };
-  assert.deepEqual(Object.keys(raw.providers), ["http://x:8080"]);
+  saveCacheSnapshot(file, "http://localhost:8080", [entry("LS-1")], 10);
+  assert.equal(
+    saveRadianceCacheSnapshot(
+      file,
+      "http://localhost:8181",
+      [{ id: "R1", max_model_len: 262144, capabilities: { reasoning: true, reasoning_efforts: ["low"] } }],
+      20,
+    ),
+    true,
+  );
+  const snap = loadRadianceCacheSnapshot(file, "http://localhost:8181");
+  assert.equal(snap?.discoveredAt, 20);
+  assert.deepEqual(snap?.entries.map((e) => e.id), ["R1"]);
+  assert.deepEqual(loadCacheSnapshot(file, "http://localhost:8080")?.entries.map((e) => e.id), ["LS-1"]);
+  assert.equal(loadRadianceCacheSnapshot(file, "http://unknown:8181"), null);
+});
+
+test("Radiance load returns null for missing file and drops malformed entries", () => {
+  assert.equal(loadRadianceCacheSnapshot(tmpCacheFile(), "http://localhost:8181"), null);
+  const file = tmpCacheFile();
+  writeFileSync(
+    file,
+    JSON.stringify({
+      version: 1,
+      providers: {},
+      radianceProviders: {
+        "http://localhost:8181": {
+          discoveredAt: 42,
+          entries: [{ id: "Good" }, { noId: true }, "junk"],
+        },
+      },
+    }),
+    "utf8",
+  );
+  assert.deepEqual(loadRadianceCacheSnapshot(file, "http://localhost:8181")?.entries.map((e) => e.id), ["Good"]);
+});
+
+test("mergeBareRadianceEntriesWithSnapshot fills capabilities only, keeping live max_model_len", () => {
+  const snapshot = {
+    discoveredAt: 1,
+    entries: [
+      { id: "Cached", max_model_len: 65536, capabilities: { reasoning: true, reasoning_efforts: ["low"] } },
+      { id: "Cached-Bare", max_model_len: 32768 },
+    ],
+  };
+  const merged = mergeBareRadianceEntriesWithSnapshot(
+    [
+      { id: "Cached", max_model_len: 131072 },
+      { id: "Live", max_model_len: 8192, capabilities: { reasoning: false } },
+      { id: "Cached-Bare", max_model_len: 16384 },
+      { id: "New-Bare", max_model_len: 4096 },
+    ],
+    snapshot,
+  );
+  const cached = merged.find((e) => e.id === "Cached");
+  assert.equal(cached?.max_model_len, 131072);
+  assert.deepEqual(cached?.capabilities?.reasoning_efforts, ["low"]);
+  assert.deepEqual(merged.find((e) => e.id === "Live")?.capabilities, { reasoning: false });
+  assert.equal(merged.find((e) => e.id === "Cached-Bare")?.capabilities, undefined);
+  assert.equal(merged.find((e) => e.id === "New-Bare")?.capabilities, undefined);
+});
+
+test("no temp files are left behind after a successful save", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-better-cache-"));
+  const cacheFile = join(dir, "cache.json");
+  assert.equal(saveCacheSnapshot(cacheFile, "http://x", [{ id: "M-1B" }], 1), true);
+  assert.deepEqual(readdirSync(dir).filter((name) => name.includes(".tmp-")), []);
 });

@@ -76,6 +76,11 @@ a row is covered on inference.
 | R8 | `kind: "radiance"` config (flat section, env, instances) | Unit | Separate instance; defaults provider/apiKey/maxTokens 16384 | ✅ | `test/config.test.ts` |
 | R9 | Cold response omits capabilities | Live + Unit | Context/max-token fallbacks; reasoning/images disabled; no load to fill them | ✅ | Live cold discovery and `test/radiance.test.ts` fallback case |
 | R10 | Authenticated Radiance discovery | Unit + Live | Bearer key is sent on `GET /v1/models`; pi lists the model; no load/unload | ✅ | `test/radiance.test.ts`, `test/register.test.ts`; disposable pi with `RADIANCE_API_KEY` |
+| R11 | Radiance last-good cache | Unit | Successful discovery writes `radianceProviders`; failed discovery restores it; `persistCache: false` writes nothing | ✅ | `test/cache.test.ts`, `test/register.test.ts` |
+| R12 | Radiance bare-entry fill | Unit | Cold live entry reuses cached capabilities, keeps live `max_model_len`; new bare IDs keep fallbacks | ✅ | `test/cache.test.ts`, `test/register.test.ts` |
+| R13 | Radiance cache across pi restarts (live) | Live | Cached catalog survives a Radiance outage at startup | ⚠️ | Unit-covered only; live restart not yet verified |
+| R14 | Radiance load offer for bare models | Unit | Bare entries queue; admin-load → refresh → admin-unload; resident/active kept loaded | ✅ | `test/enrich.test.ts`, `test/register.test.ts`; live Radiance load not yet verified |
+| R15 | Radiance load offer / `/radiance-load` | Isolated | Bare models re-offered regardless of `promptLoad`; stub admin-load enriches, then admin-unload; no chat probe | ✅ | `scripts/radiance-isolated-test.mjs` (tmux + Radiance-mode stub); `/radiance-load` shares `runLoadCommand` with the offer path |
 
 ## C. Effort / context mapping
 
@@ -163,13 +168,13 @@ a row is covered on inference.
 
 | ID | Scenario / error | Layer | Expected behavior | Status | How to run |
 |---|---|---|---|---|---|
-| G1 | `/llama-swap-refresh` | Isolated | Counts notified; effort/context changes drained; no loads | ✅ | Verified with `isolated-pi.sh ui` |
+| G1 | `/harbor-refresh` | Isolated | Counts notified; effort/context changes drained; no loads | ✅ | Verified with `isolated-pi.sh ui` |
 | G2 | `/llama-swap-load` load-all sequential | Isolated | See E17 | ✅ | Verified with `isolated-pi.sh ui` |
 | G3 | `/llama-swap-load` when all enriched | Isolated | "all models already discovered" | ✅ | Verified with `isolated-pi.sh ui` after enriching all |
-| G5 | `/llama-swap-reprobe <id>` | Live | Cycle + efforts/context reported | ✅ | Acceptance #10; re-verified isolated (stub log: unload → load → refresh → unload) |
-| G6 | `/llama-swap-reprobe <unknown>` | Live | Reported, never loaded | ✅ | Acceptance #10; re-verified isolated |
-| G7 | `/llama-swap-context <id>` enriched | Live | Context reported, no load | ✅ | Acceptance #11; re-verified isolated ("already discovered") |
-| G8 | `/llama-swap-context <id>` bare | Live | Confirm → load → discover → unload | ✅ | Acceptance #11; also verified isolated (context 65536 reported) |
+| G5 | `/llama-swap-reprobe <id>` | Live | Cycle + efforts/context reported | ✅ | Acceptance #11; re-verified isolated (stub log: unload → load → refresh → unload) |
+| G6 | `/llama-swap-reprobe <unknown>` | Live | Reported, never loaded | ✅ | Acceptance #11; re-verified isolated |
+| G7 | `/llama-swap-context <id>` enriched | Live | Context reported, no load | ✅ | Acceptance #12; re-verified isolated ("already discovered") |
+| G8 | `/llama-swap-context <id>` bare | Live | Confirm → load → discover → unload | ✅ | Acceptance #12; also verified isolated (context 65536 reported) |
 | G9 | `/llama-swap-context <unknown>` | Isolated | Error, nothing loaded | ✅ | Verified: `unknown model "Nope-1B"` |
 | G10 | Commands without args / non-UI context | Isolated | Usage error / UI warning, no throw | ⚠️ | No-arg usage errors verified isolated; headless/non-UI path not exercised |
 | G11 | `session_shutdown` cleanup | — | No resources held (no timers/watchers) | ✅ | By construction: factory starts nothing; nothing to clean up |
@@ -189,15 +194,15 @@ a row is covered on inference.
 | I2 | `persistCache: false` | Unit | No cache file written or read | ✅ | `test/register.test.ts` |
 | I3 | Cache restore when server is down | Unit + Isolated | `/model` served from snapshot; warning names cache age | ✅ | `test/register.test.ts`; isolated: stub killed → `--list-models` showed cached catalog |
 | I4 | Corrupt / wrong-version / malformed cache | Unit | Treated as no cache, no throw | ✅ | `test/cache.test.ts` |
-| I5 | Metadata mismatch hold | Unit + Isolated | Cached metadata served until approval; `forceLive` (`/llama-swap-refresh`, enrichment load) applies live | ✅ | `test/register.test.ts`; `npm run test:cache-lifecycle` phases D/E cover No, Yes, and force-refresh live precedence |
+| I5 | Metadata mismatch hold | Unit + Isolated | Cached metadata served until approval; `forceLive` (`/harbor-refresh`, enrichment load) applies live | ✅ | `test/register.test.ts`; `npm run test:cache-lifecycle` phases D/E cover No, Yes, and force-refresh live precedence |
 | I6 | Restart detection (all previously-enriched bare, same ID set) | Unit + Isolated | One `pendingRestartNotice`, no load queue (snapshot-enriched IDs never re-queue on later refreshes) | ✅ | `test/register.test.ts`; `npm run test:cache-lifecycle` phase B restarts both processes and checks notice/no prompt |
 | I6b | Bare live entry with a previously enriched cached entry | Unit + Isolated | Cached context/thinking retained for registration and persistence; new bare IDs still use fallbacks; no load POSTs | ✅ | `test/register.test.ts`, `test/cache.test.ts`; `npm run test:cache-lifecycle` phases B/C verify real pi registration and cache |
 | I7 | First refresh with snapshot queues only new bare IDs | Unit | Previously-seen bare IDs do not re-prompt | ✅ | `test/register.test.ts` |
 | I8 | Dropped ID pruned | Unit | Removed from cache snapshot and `askedIds` on next success | ✅ | `test/register.test.ts` |
 | I9 | `askedIds` once-ever on skip | Unit + Isolated | Skipped IDs recorded persistently; load failure does not set the flag | ✅ | `test/setup.test.ts`; `npm run test:cache-lifecycle` phase C verifies skip persistence and no re-prompt |
-| I10 | Setup state / `writeSettingsUrl` guards | Unit | Malformed `settings.json` refused; only `url` merged; backup + atomic rename; no temp leftovers | ✅ | `test/setup.test.ts` |
+| I10 | Setup state / `writeSettingsSectionUrl` guards | Unit | Malformed `settings.json` refused; only `url` merged; backup + atomic rename; no temp leftovers | ✅ | `test/setup.test.ts` |
 | I11 | Mixed live/cached catalog with a new bare ID | Isolated | Unchanged live metadata wins; bare IDs fill from cache; new bare ID uses fallback and skip is persisted | ✅ | `npm run test:cache-lifecycle` phase C |
-| I12 | Changed live metadata and approval choices | Isolated | No keeps cached values; Yes or `/llama-swap-refresh` applies live context/efforts and updates cache | ✅ | `npm run test:cache-lifecycle` phases D/E |
+| I12 | Changed live metadata and approval choices | Isolated | No keeps cached values; Yes or `/harbor-refresh` applies live context/efforts and updates cache | ✅ | `npm run test:cache-lifecycle` phases D/E |
 
 ## H. Upstream / live-only quirks
 

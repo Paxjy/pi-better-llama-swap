@@ -16,7 +16,13 @@ import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { DEFAULT_EXCLUDE_PATTERN, loadConfig, normalizeInstance } from "../src/config.ts";
+import {
+  DEFAULT_EXCLUDE_PATTERN,
+  isLlamaSwapUrlConfigured,
+  loadConfig,
+  normalizeInstance,
+  resolveRadianceProbeApiKey,
+} from "../src/config.ts";
 
 function tempAgentDir(settings?: unknown): string {
   const dir = mkdtempSync(join(tmpdir(), "pi-local-llm-harbor-config-"));
@@ -457,6 +463,24 @@ test("env and settings apiKey win over auth.json", () => {
   assert.equal(loadConfig({ env: {}, agentDir: dir2 }).instances[0].apiKey, "from-settings");
 });
 
+test("resolveRadianceProbeApiKey resolves env > settings > auth.json before any instance exists", () => {
+  const dir = tempAgentDir({ radiance: { apiKey: "from-settings" } });
+  writeFileSync(join(dir, "auth.json"), JSON.stringify({ radiance: { type: "api_key", key: "from-auth" } }));
+  assert.equal(resolveRadianceProbeApiKey(dir, { RADIANCE_API_KEY: "from-env" }), "from-env");
+  assert.equal(resolveRadianceProbeApiKey(dir, {}), "from-settings");
+  const authOnly = tempAgentDir();
+  writeFileSync(join(authOnly, "auth.json"), JSON.stringify({ radiance: { type: "api_key", key: "from-auth" } }));
+  assert.equal(resolveRadianceProbeApiKey(authOnly, {}), "from-auth");
+  assert.equal(resolveRadianceProbeApiKey(tempAgentDir(), {}), undefined);
+});
+
+test("isLlamaSwapUrlConfigured ignores Radiance-only configuration", () => {
+  assert.equal(isLlamaSwapUrlConfigured(tempAgentDir(), {}), false);
+  assert.equal(isLlamaSwapUrlConfigured(tempAgentDir({ radiance: { url: "http://localhost:8181" } }), {}), false);
+  assert.equal(isLlamaSwapUrlConfigured(tempAgentDir({ "llama-swap": { url: "http://localhost:8080" } }), {}), true);
+  assert.equal(isLlamaSwapUrlConfigured(tempAgentDir(), { LLAMA_SWAP_URL: "http://localhost:8080" }), true);
+});
+
 test("instances without apiKey fall back to auth.json by provider ID", () => {
   const dir = tempAgentDirWithAuth({
     "llama-swap": { type: "api_key", key: "auth-a" },
@@ -473,4 +497,46 @@ test("instances without apiKey fall back to auth.json by provider ID", () => {
   const inst = loadConfig({ env: {}, agentDir: dir });
   assert.equal(inst.instances[0].apiKey, "auth-a");
   assert.equal(inst.instances[1].apiKey, "explicit");
+});
+
+test("Radiance flat config: invalid env URL falls back to settings url", () => {
+  const config = loadConfig({
+    env: { RADIANCE_URL: "not a url" },
+    agentDir: tempAgentDir({ radiance: { url: "http://file-radiance:8181" } }),
+  });
+  assert.equal(config.instances.find((i) => i.kind === "radiance")?.baseUrl, "http://file-radiance:8181");
+});
+
+test("Radiance flat config: apiKey falls back to auth.json by provider", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-local-llm-harbor-config-"));
+  writeFileSync(join(dir, "auth.json"), JSON.stringify({ radiance: { type: "api_key", key: "from-auth" } }));
+  writeFileSync(join(dir, "settings.json"), JSON.stringify({ radiance: { url: "http://r:8181" } }));
+  const config = loadConfig({ env: {}, agentDir: dir });
+  assert.equal(config.instances.find((i) => i.kind === "radiance")?.apiKey, "from-auth");
+});
+
+test("Radiance flat config: provider and maxTokens precedence (env > file > default)", () => {
+  const config = loadConfig({
+    env: { RADIANCE_URL: "http://r:8181" },
+    agentDir: tempAgentDir({ radiance: { provider: "file-prov", maxTokens: 8192 } }),
+  });
+  const radiance = config.instances.find((i) => i.kind === "radiance");
+  assert.equal(radiance?.provider, "file-prov");
+  assert.equal(radiance?.maxTokens, 8192);
+  const defaulted = loadConfig({ env: { RADIANCE_URL: "http://r:8181" }, agentDir: tempAgentDir({}) });
+  assert.equal(defaulted.instances.find((i) => i.kind === "radiance")?.maxTokens, 16384);
+});
+
+test("Radiance flat config: duplicate provider ID with llama-swap is ignored", () => {
+  const config = loadConfig({
+    env: { RADIANCE_URL: "http://r:8181", RADIANCE_PROVIDER: "llama-swap" },
+    agentDir: tempAgentDir({ "llama-swap": { url: "http://l:8080" } }),
+  });
+  assert.equal(config.instances.filter((i) => i.provider === "llama-swap").length, 1);
+  assert.equal(config.instances.find((i) => i.kind === "radiance"), undefined);
+});
+
+test("explicitlyConfigured is true for a Radiance-env-only configuration", () => {
+  const config = loadConfig({ env: { RADIANCE_URL: "http://r:8181" }, agentDir: tempAgentDir({}) });
+  assert.equal(config.explicitlyConfigured, true);
 });

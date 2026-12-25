@@ -12,6 +12,9 @@
  */
 
 import type { LlamaSwapModelEntry } from "./types.ts";
+import { fetchModelsEnvelope } from "./http.ts";
+import { PROVIDER_KINDS } from "./providers.ts";
+import { isRecord } from "./guards.ts";
 
 export interface DiscoverOptions {
   baseUrl: string;
@@ -35,75 +38,6 @@ export interface DiscoveryResult {
   aborted: boolean;
 }
 
-type RawRecord = Record<string, unknown>;
-
-function isRecord(value: unknown): value is RawRecord {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function isAbortError(error: unknown): boolean {
-  if (typeof error === "object" && error !== null && "name" in error) {
-    return (error as { name?: unknown }).name === "AbortError";
-  }
-  return false;
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : "unknown error";
-}
-
-/** Node's fetch puts the real reason (ECONNREFUSED, ENOTFOUND, …) on `cause`. */
-function causeCode(error: unknown): string | undefined {
-  if (typeof error === "object" && error !== null && "cause" in error) {
-    const cause = (error as { cause?: unknown }).cause;
-    if (typeof cause === "object" && cause !== null && "code" in cause) {
-      const code = (cause as { code?: unknown }).code;
-      if (typeof code === "string" && code.length > 0) return code;
-    }
-  }
-  return undefined;
-}
-
-const MAX_TIMEOUT_MS = 2_147_483_647;
-
-interface RequestSignals {
-  signal: AbortSignal;
-  /** True once the internal timeout fired (vs. the caller aborting). A
-   *  timeout also surfaces as an AbortError, so this flag — not the error
-   *  name — is what distinguishes the two. */
-  timedOut: () => boolean;
-  effectiveTimeout: number;
-}
-
-function requestSignals(
-  signal: AbortSignal | undefined,
-  timeoutMs: number,
-): RequestSignals {
-  const effectiveTimeout =
-    Number.isSafeInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= MAX_TIMEOUT_MS
-      ? timeoutMs
-      : 10_000;
-  const timeout = AbortSignal.timeout(effectiveTimeout);
-  let timedOut = false;
-  timeout.addEventListener("abort", () => {
-    timedOut = true;
-  }, { once: true });
-  return {
-    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-    timedOut: () => timedOut,
-    effectiveTimeout,
-  };
-}
-
-function failure(
-  options: DiscoverOptions,
-  error: string,
-  aborted: boolean,
-): DiscoveryResult {
-  options.log?.(error);
-  return { entries: [], error, aborted };
-}
-
 /**
  * Fetch and parse the model catalog for one instance.
  * Never throws for network/HTTP/parse/abort failures.
@@ -111,54 +45,22 @@ function failure(
 export async function discoverModelsDetailed(
   options: DiscoverOptions,
 ): Promise<DiscoveryResult> {
-  const fetchImpl = options.fetchImpl ?? globalThis.fetch;
-  if (typeof fetchImpl !== "function") {
-    return failure(options, "Discovery failed: fetch is unavailable", false);
-  }
-
-  const root = options.baseUrl.replace(/\/+$/, "");
-  const url = `${root}/v1/models`;
-  const signals = requestSignals(options.signal, options.timeoutMs ?? 10_000);
-
-  let response: Response;
-  try {
-    response = await fetchImpl(url, { method: "GET", signal: signals.signal });
-  } catch (error) {
-    // Timeout first: it surfaces as an AbortError too, but it is a failure,
-    // not a caller abort — callers treat `aborted` as "stay quiet".
-    if (signals.timedOut()) {
-      return failure(
-        options,
-        `Discovery failed: timed out after ${signals.effectiveTimeout}ms`,
-        false,
-      );
-    }
-    if (options.signal?.aborted === true || isAbortError(error)) {
-      return failure(options, "Discovery aborted", true);
-    }
-    const cause = causeCode(error);
-    return failure(
-      options,
-      `Discovery failed: could not reach ${root}${cause ? ` (${cause})` : ""}`,
-      false,
-    );
-  }
-  if (!response.ok) {
-    return failure(options, `Discovery failed: HTTP ${response.status}`, false);
-  }
-  let payload: unknown;
-  try {
-    payload = await response.json();
-  } catch {
-    return failure(options, "Discovery failed: malformed /v1/models response", false);
-  }
-  if (!isRecord(payload) || !Array.isArray(payload.data)) {
-    return failure(options, "Discovery failed: malformed /v1/models envelope", false);
-  }
-  const entries = payload.data
-    .map((raw) => parseModelEntry(raw))
-    .filter((entry): entry is LlamaSwapModelEntry => entry !== null);
-  return { entries, error: null, aborted: false };
+  const result = await fetchModelsEnvelope({
+    baseUrl: options.baseUrl,
+    auth: PROVIDER_KINDS["llama-swap"].discoverAuth,
+    signal: options.signal,
+    timeoutMs: options.timeoutMs,
+    fetchImpl: options.fetchImpl,
+    log: options.log,
+  });
+  if (result.error) return { entries: [], error: result.error, aborted: result.aborted };
+  return {
+    entries: result.rows
+      .map((raw) => parseModelEntry(raw))
+      .filter((entry): entry is LlamaSwapModelEntry => entry !== null),
+    error: null,
+    aborted: false,
+  };
 }
 
 /**

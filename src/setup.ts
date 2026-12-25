@@ -19,6 +19,7 @@
 
 import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { isRecord, type RawRecord } from "./guards.ts";
 
 export const SETUP_STATE_VERSION = 1;
 
@@ -28,12 +29,6 @@ export interface SetupState {
   setupDismissed: boolean;
   /** Per baseUrl: model IDs already offered a load prompt and skipped. */
   askedIds: Record<string, string[]>;
-}
-
-type RawRecord = Record<string, unknown>;
-
-function isRecord(value: unknown): value is RawRecord {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function defaultState(): SetupState {

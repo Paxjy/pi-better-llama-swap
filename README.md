@@ -7,7 +7,8 @@ providers, and picks up each model's real context size automatically.
 
 It also discovers **Radiance** instances (a separate `kind`, configured with a
 `"radiance"` settings section or `RADIANCE_URL`). Radiance discovery is
-read-only and never loads a model to fill missing metadata. When
+read-only; missing capabilities are filled from the last-good cache or
+discovered via a consent-gated admin load, never during discovery. When
 `RADIANCE_API_KEY` or `radiance.apiKey` is configured, the extension sends
 it as a bearer credential on discovery and chat requests; it is never logged.
 Reported capabilities are mapped; if a cold response omits them, fallbacks and
@@ -30,7 +31,7 @@ no runtime dependencies.
 
 ## How discovery works (first load matters)
 
-On startup, on every pi model refresh, and on `/llama-swap-refresh`, the
+On startup, on every pi model refresh, and on `/harbor-refresh`, the
 extension fetches `GET {baseUrl}/v1/models` live. Discovery never loads
 sleeping models. The last-good catalog is persisted to an extension-owned
 sidecar cache (unless `persistCache` is disabled) so it survives outages and
@@ -67,7 +68,7 @@ pi starts
        └─ registerProviders(): one-shot GET {baseUrl}/v1/models per instance
             └─ pi.registerProvider(name, { baseUrl: {root}/v1, models, refreshModels })
 
-pi refreshes models (or /model, /llama-swap-refresh)
+pi refreshes models (or /model, /harbor-refresh)
   └─ refreshModels: GET /v1/models  (never POSTs)
        └─ each entry → contextWindow + reasoning + thinkingLevelMap
 
@@ -197,7 +198,7 @@ without a trailing slash (trailing slashes are stripped).
 | Ask before loading new models | `promptLoad` | `LLAMA_SWAP_PROMPT_LOAD=0` | `true` |
 | Persist last-good catalog between pi starts | `persistCache` | `LLAMA_SWAP_PERSIST_CACHE=0` | `true` |
 
-`persistCache` keeps the last successful discovery in
+`persistCache` keeps the last successful discovery in a sidecar cache file.
 The legacy cache filename `{agentDir}/pi-better-llama-swap-cache.json` is
 retained for compatibility, so `/model` still shows the last known catalog
 when llama-swap is unreachable at startup, and the
@@ -211,7 +212,7 @@ persistence, rather than being overwritten with fallback values.
 
 | Command | TL;DR |
 |---|---|
-| `/llama-swap-refresh` | Read-only catalog sync: rediscover and re-register; nothing loads. |
+| `/harbor-refresh` | Read-only catalog sync for **every** provider: rediscover and re-register; nothing loads. |
 | `/llama-swap-load` | Enriches models with *missing* metadata, in a batch you pick. |
 | `/llama-swap-reprobe <modelId>` | Forces *one* model to be re-probed when its cached metadata is stale. |
 | `/llama-swap-context <modelId>` | Shows (or discovers) one model's context. |
@@ -219,10 +220,11 @@ persistence, rather than being overwritten with fallback values.
 | `/radiance-setup` | Probes a Radiance base URL and writes it to the `"radiance"` settings section. |
 | `/llama-swap-unload [modelId]` | Unload the current llama-swap model, or a named local model, after confirmation. |
 | `/radiance-unload [modelId]` | Unload the current Radiance model, or a named local model, after confirmation. |
+| `/radiance-load` | Loads bare Radiance models (no capabilities yet) to discover their metadata, then unloads them. |
 
-The extension registers eight commands:
+The extension registers nine commands:
 
-- **`/llama-swap-refresh`** — Re-discover every configured instance with
+- **`/harbor-refresh`** — Re-discover every configured instance (all provider kinds) with
   `GET /v1/models` and re-register the providers immediately, so `/model`
   reflects the current catalog without restarting pi. Reports how many
   models were found per instance and notifies about effort/context changes
@@ -310,7 +312,7 @@ non-autodetect upstreams like Strata):
 [docs/troubleshooting.md](docs/troubleshooting.md).
 
 - **No `llama-swap` models in `/model`.** Check the server is up:
-  `curl -s http://localhost:8080/v1/models`. Run `/llama-swap-refresh` after
+  `curl -s http://localhost:8080/v1/models`. Run `/harbor-refresh` after
   restarting it. With `LLAMA_SWAP_VERBOSE=1` the extension logs discovery
   failures to stderr. A down server never blocks pi — the provider just stays
   empty until the next refresh.

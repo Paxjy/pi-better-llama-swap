@@ -23,31 +23,14 @@
  *    reports "off" or `capabilities.thinking.types.disabled.supported`.
  */
 
-import {
-  PI_THINKING_LEVELS,
-  type LlamaSwapModelEntry,
-  type PiThinkingLevel,
-} from "./types.ts";
+import type { LlamaSwapModelEntry, PiThinkingLevel } from "./types.ts";
+import { buildThinkingLevelMapFromEfforts } from "./thinking.ts";
+import { isRecord, uniqueStrings, type RawRecord } from "./guards.ts";
 
 /** Provider effort words exactly as the server reported them, deduplicated. */
 export interface EffortSet {
   /** e.g. `["low", "medium", "high", "xhigh"]`. */
   supported: string[];
-}
-
-type RawRecord = Record<string, unknown>;
-
-function isRecord(value: unknown): value is RawRecord {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function uniqueStrings(value: unknown): string[] | null {
-  if (!Array.isArray(value)) return null;
-  const words = value.filter(
-    (item): item is string => typeof item === "string" && item.trim() !== "",
-  );
-  const unique = [...new Set(words)];
-  return unique.length > 0 ? unique : null;
 }
 
 function recordField(value: unknown, key: string): RawRecord | null {
@@ -58,7 +41,7 @@ function recordField(value: unknown, key: string): RawRecord | null {
 
 function fromReasoning(entry: LlamaSwapModelEntry): string[] | null {
   const reasoning = recordField(entry, "reasoning");
-  return uniqueStrings(reasoning?.supported_efforts);
+  return uniqueStrings(reasoning?.supported_efforts) ?? null;
 }
 
 function fromCapabilities(entry: LlamaSwapModelEntry): string[] | null {
@@ -79,7 +62,7 @@ function fromMeta(entry: LlamaSwapModelEntry): string[] | null {
   const llamaswap = recordField(meta, "llamaswap");
   const reasoning = recordField(llamaswap, "reasoning");
   if (!reasoning || reasoning.supported === false) return null;
-  return uniqueStrings(reasoning.efforts);
+  return uniqueStrings(reasoning.efforts) ?? null;
 }
 
 function fromReasoningOptions(entry: LlamaSwapModelEntry): string[] | null {
@@ -92,10 +75,6 @@ function fromReasoningOptions(entry: LlamaSwapModelEntry): string[] | null {
   }
   const unique = [...new Set(words)];
   return unique.length > 0 ? unique : null;
-}
-
-function isPiThinkingLevel(value: string): value is PiThinkingLevel {
-  return (PI_THINKING_LEVELS as readonly string[]).includes(value);
 }
 
 /**
@@ -114,30 +93,16 @@ export function extractEfforts(entry: LlamaSwapModelEntry): EffortSet | null {
 
 /**
  * Build a pi `thinkingLevelMap` from an extracted EffortSet.
- * Returns undefined when there is nothing recognizable to map.
+ * Returns undefined when there is nothing recognizable to map. The
+ * disabling value for `off` is unverified against llama-server, so
+ * `off` stays `null` (hidden) even when the server reports it.
  */
 export function buildThinkingLevelMap(
   efforts: EffortSet,
 ): Partial<Record<PiThinkingLevel, string | null>> | undefined {
-  const supported = new Set(
-    efforts.supported.filter((word): word is PiThinkingLevel => isPiThinkingLevel(word)),
-  );
-  if (supported.size === 0) return undefined;
-
-  const map: Partial<Record<PiThinkingLevel, string | null>> = {};
-  for (const level of PI_THINKING_LEVELS) {
-    if (level === "off") {
-      // Always hidden: no disabling value has been verified live against
-      // llama-server, so identity-mapping "off" would guess one. Even a
-      // server-reported "off" stays null until verification.
-      map[level] = null;
-    } else if (supported.has(level)) {
-      map[level] = level;
-    } else if (level === "xhigh" || level === "max") {
-      // Opt-in levels stay omitted when unsupported.
-    } else {
-      map[level] = null;
-    }
-  }
-  return map;
+  return buildThinkingLevelMapFromEfforts(efforts.supported, {
+    offWord: null,
+    offDisableValue: null,
+    requireNonOffLevel: false,
+  });
 }

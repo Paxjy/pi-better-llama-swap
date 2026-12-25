@@ -21,7 +21,9 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { dirname } from "node:path";
 import { parseModelEntry } from "./discover.ts";
 import { isEnrichedEntry } from "./models.ts";
+import { isEnrichedRadianceEntry, parseRadianceEntry, type RadianceModelEntry } from "./radiance.ts";
 import type { LlamaSwapModelEntry } from "./types.ts";
+import { isRecord, type RawRecord } from "./guards.ts";
 
 export const CACHE_VERSION = 1;
 
@@ -33,27 +35,34 @@ export interface CacheSnapshot {
   entries: LlamaSwapModelEntry[];
 }
 
+/** One Radiance instance's last successful discovery, as persisted. */
+export interface RadianceCacheSnapshot {
+  discoveredAt: number;
+  entries: RadianceModelEntry[];
+}
+
 interface CacheFileData {
   version: number;
   providers: Record<string, CacheSnapshot>;
+  /** Radiance snapshots, keyed by baseUrl; absent in pre-Radiance files. */
+  radianceProviders?: Record<string, RadianceCacheSnapshot>;
 }
 
-type RawRecord = Record<string, unknown>;
-
-function isRecord(value: unknown): value is RawRecord {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+function snapshotTimestamp(raw: RawRecord): number | null {
+  return typeof raw.discoveredAt === "number" && Number.isFinite(raw.discoveredAt) && raw.discoveredAt > 0
+    ? raw.discoveredAt
+    : null;
 }
 
 function validateSnapshot(raw: unknown): CacheSnapshot | null {
   if (!isRecord(raw)) return null;
-  if (typeof raw.discoveredAt !== "number" || !Number.isFinite(raw.discoveredAt) || raw.discoveredAt <= 0) {
-    return null;
-  }
+  const discoveredAt = snapshotTimestamp(raw);
+  if (discoveredAt === null) return null;
   if (!Array.isArray(raw.entries)) return null;
   const entries = raw.entries
     .map((entry) => parseModelEntry(entry))
     .filter((entry): entry is LlamaSwapModelEntry => entry !== null);
-  return { discoveredAt: raw.discoveredAt, entries };
+  return { discoveredAt, entries };
 }
 
 /**
@@ -91,36 +100,85 @@ function readCacheFile(cacheFile: string): CacheFileData | null {
   if (!isRecord(parsed) || parsed.version !== CACHE_VERSION || !isRecord(parsed.providers)) {
     return null;
   }
+  if (parsed.radianceProviders !== undefined && !isRecord(parsed.radianceProviders)) {
+    return null;
+  }
   return parsed as unknown as CacheFileData;
 }
 
-/**
- * Load the persisted snapshot for one baseUrl, or null when there is none
- * (no file, corrupt file, wrong version, unknown baseUrl). Never throws.
- */
-export function loadCacheSnapshot(cacheFile: string, baseUrl: string): CacheSnapshot | null {
-  const data = readCacheFile(cacheFile);
-  if (!data) return null;
-  const raw = data.providers[baseUrl];
-  return raw === undefined ? null : validateSnapshot(raw);
+function validateRadianceSnapshot(raw: unknown): RadianceCacheSnapshot | null {
+  if (!isRecord(raw)) return null;
+  const discoveredAt = snapshotTimestamp(raw);
+  if (discoveredAt === null) return null;
+  if (!Array.isArray(raw.entries)) return null;
+  const entries = raw.entries
+    .map((entry) => parseRadianceEntry(entry))
+    .filter((entry): entry is RadianceModelEntry => entry !== null);
+  return { discoveredAt, entries };
 }
 
 /**
- * Persist one baseUrl's snapshot, preserving other providers' entries.
- * Atomic and best-effort: returns false instead of throwing on any I/O
- * failure so a refresh is never broken by a cache write.
+ * Keep the last known capabilities when a live Radiance entry for the
+ * same ID is bare (no `capabilities`). Live entries always win on
+ * `max_model_len`/`state`; new bare entries stay bare. Duplicate IDs
+ * retain first-occurrence behavior used by `toRadiancePiModels`.
  */
-export function saveCacheSnapshot(
+export function mergeBareRadianceEntriesWithSnapshot(
+  entries: readonly RadianceModelEntry[],
+  snapshot: RadianceCacheSnapshot | null,
+): RadianceModelEntry[] {
+  if (!snapshot) return [...entries];
+  const cachedById = new Map<string, RadianceModelEntry>();
+  for (const entry of snapshot.entries) {
+    if (!cachedById.has(entry.id)) cachedById.set(entry.id, entry);
+  }
+  const seen = new Set<string>();
+  return entries.map((entry) => {
+    if (seen.has(entry.id)) return entry;
+    seen.add(entry.id);
+    if (isEnrichedRadianceEntry(entry)) return entry;
+    const cached = cachedById.get(entry.id);
+    return cached && isEnrichedRadianceEntry(cached)
+      ? { ...entry, capabilities: cached.capabilities }
+      : entry;
+  });
+}
+
+type CacheSection = string;
+
+function loadSnapshot<S>(
   cacheFile: string,
   baseUrl: string,
-  entries: readonly LlamaSwapModelEntry[],
-  discoveredAt: number,
+  section: CacheSection,
+  validate: (raw: unknown) => S | null,
+): S | null {
+  const data = readCacheFile(cacheFile);
+  const map = section === "providers"
+    ? data?.providers
+    : section === "radianceProviders"
+      ? data?.radianceProviders
+      : undefined;
+  if (!map) return null;
+  const raw = map[baseUrl];
+  return raw === undefined ? null : validate(raw);
+}
+
+function saveSnapshot<S extends CacheSnapshot | RadianceCacheSnapshot>(
+  cacheFile: string,
+  baseUrl: string,
+  section: CacheSection,
+  snapshot: S,
 ): boolean {
   try {
-    const existing = readCacheFile(cacheFile);
-    const data: CacheFileData = existing ?? { version: CACHE_VERSION, providers: {} };
+    const data: CacheFileData = readCacheFile(cacheFile) ?? { version: CACHE_VERSION, providers: {} };
     data.version = CACHE_VERSION;
-    data.providers[baseUrl] = { discoveredAt, entries: [...entries] };
+    if (section === "providers") {
+      data.providers = { ...data.providers, [baseUrl]: snapshot as CacheSnapshot };
+    } else if (section === "radianceProviders") {
+      data.radianceProviders = { ...(data.radianceProviders ?? {}), [baseUrl]: snapshot as RadianceCacheSnapshot };
+    } else {
+      return false;
+    }
     const dir = dirname(cacheFile);
     if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
     const tmp = `${cacheFile}.tmp-${process.pid}`;
@@ -130,4 +188,43 @@ export function saveCacheSnapshot(
   } catch {
     return false;
   }
+}
+
+/**
+ * Load the persisted snapshot for one baseUrl, or null when there is none
+ * (no file, corrupt file, wrong version, unknown baseUrl). Never throws.
+ */
+export function loadCacheSnapshot(cacheFile: string, baseUrl: string): CacheSnapshot | null {
+  return loadSnapshot(cacheFile, baseUrl, "providers", validateSnapshot);
+}
+
+/** Persist one baseUrl's snapshot, preserving other providers' entries.
+ * Atomic and best-effort: returns false instead of throwing on any I/O
+ * failure so a refresh is never broken by a cache write. */
+export function saveCacheSnapshot(
+  cacheFile: string,
+  baseUrl: string,
+  entries: readonly LlamaSwapModelEntry[],
+  discoveredAt: number,
+): boolean {
+  return saveSnapshot(cacheFile, baseUrl, "providers", { discoveredAt, entries: [...entries] });
+}
+
+/** Load the persisted Radiance snapshot for one baseUrl, or null. Never throws. */
+export function loadRadianceCacheSnapshot(
+  cacheFile: string,
+  baseUrl: string,
+): RadianceCacheSnapshot | null {
+  return loadSnapshot(cacheFile, baseUrl, "radianceProviders", validateRadianceSnapshot);
+}
+
+/** Persist one Radiance baseUrl's snapshot, preserving every other
+ * provider's (llama-swap and Radiance) snapshot. Atomic, best-effort. */
+export function saveRadianceCacheSnapshot(
+  cacheFile: string,
+  baseUrl: string,
+  entries: readonly RadianceModelEntry[],
+  discoveredAt: number,
+): boolean {
+  return saveSnapshot(cacheFile, baseUrl, "radianceProviders", { discoveredAt, entries: [...entries] });
 }

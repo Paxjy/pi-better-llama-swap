@@ -15,22 +15,35 @@
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { dirname } from "node:path";
 import {
-  DEFAULT_API_KEY,
-  DEFAULT_RADIANCE_API_KEY,
+  isLlamaSwapUrlConfigured,
   loadConfig,
   normalizeBaseUrl,
+  resolveRadianceProbeApiKey,
 } from "../src/config.ts";
 import { discoverModelsDetailed } from "../src/discover.ts";
-import { discoverRadianceModelsDetailed } from "../src/radiance.ts";
-import { enrichBatch, enrichModel, reprobeModel, type EnrichDeps } from "../src/enrich.ts";
+import {
+  discoverRadianceModelsDetailed,
+  isEnrichedRadianceEntry,
+} from "../src/radiance.ts";
+import {
+  enrichBatch,
+  enrichModel,
+  reprobeModel,
+  type EnrichDeps,
+  type ProbeEntry,
+} from "../src/enrich.ts";
+import { PROVIDER_KINDS } from "../src/providers.ts";
 import {
   loadModel,
-  unloadModel,
+  loadRadianceModel,
   localUnloadTargets,
+  resolveUnloadTarget,
+  unloadModel,
   type LoadFailureReason,
   type LoadResult,
   type LocalProviderModels,
   type LocalUnloadTarget,
+  type LoadOptions,
 } from "../src/load.ts";
 import { isEnrichedEntry } from "../src/models.ts";
 import { defaultApiKeyReminder, outcomeNotice, restartNotice } from "../src/notify.ts";
@@ -39,10 +52,9 @@ import {
   markSetupDismissed,
   recordAskedIds,
   writeSettingsSectionUrl,
-  writeSettingsUrl,
 } from "../src/setup.ts";
 import { registerProviders, type EffortChange, type InstanceState, type ProvidersHandle } from "../src/register.ts";
-import type { ResolvedConfig } from "../src/types.ts";
+import type { InstanceKind, ResolvedConfig } from "../src/types.ts";
 import {
   WELCOME_TITLE,
   parseWelcomeChoice,
@@ -155,17 +167,47 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     ctx.ui.notify(notice.message, notice.type);
   }
 
-  /**
-   * Wire the real handle into `src/enrich.ts`'s sequencing. The
+  /** Kind-specific enrichment wiring: only the load/discover functions,
+   * the already-loaded predicate, and whether the post-load refresh
+   * must force live discovery past an approval hold differ. */
+  interface EnrichDepsProfile {
+    load: (options: LoadOptions) => Promise<import("../src/load.ts").LoadResult>;
+    discover: (
+      options: { baseUrl: string; apiKey?: string; signal?: AbortSignal; timeoutMs: number; log?: (message: string) => void },
+    ) => Promise<{ entries: readonly ProbeEntry[]; error: string | null; aborted: boolean }>;
+    wasLoadedBefore: (entries: readonly ProbeEntry[], modelId: string) => boolean;
+    forceLiveRefresh: boolean;
+  }
+
+  const DEPS_PROFILES: Record<InstanceKind, EnrichDepsProfile> = {
+    "llama-swap": {
+      load: loadModel,
+      discover: discoverModelsDetailed as EnrichDepsProfile["discover"],
+      wasLoadedBefore: (entries, modelId) =>
+        entries.some((entry) => entry.id === modelId && (entry as { status?: { value?: string } }).status?.value === "loaded"),
+      // An enrichment load is an explicit user action: apply live
+      // discovery even if a metadata-change hold is pending.
+      forceLiveRefresh: true,
+    },
+    radiance: {
+      load: loadRadianceModel,
+      discover: discoverRadianceModelsDetailed as EnrichDepsProfile["discover"],
+      wasLoadedBefore: (entries, modelId) =>
+        entries.some((entry) => entry.id === modelId && (entry as { state?: string }).state === "resident"),
+      forceLiveRefresh: false,
+    },
+  };
+
+  /** Wire the real handle into `src/enrich.ts`'s sequencing. The
    * keep-loaded decision (already loaded / currently selected) and the
-   * load → refresh → unload ordering live in `enrichModel` itself.
-   */
-  function enrichDeps(
+   * load → refresh → unload ordering live in `enrichModel` itself. */
+  function makeEnrichDeps(
     state: InstanceState,
     signal: AbortSignal | undefined,
-  ): EnrichDeps | null {
+  ): EnrichDeps<ProbeEntry> | null {
     if (!handle) return null;
     const activeHandle = handle;
+    const profile = DEPS_PROFILES[state.instance.kind];
     return {
       baseUrl: state.instance.baseUrl,
       apiKey: state.instance.apiKey,
@@ -174,13 +216,15 @@ export default async function (pi: ExtensionAPI): Promise<void> {
       unloadTimeoutMs: UNLOAD_TIMEOUT_MS,
       signal,
       log: debugLog,
-      load: loadModel,
+      load: profile.load,
       unload: unloadModel,
-      discover: discoverModelsDetailed,
+      discover: profile.discover,
+      wasLoadedBefore: profile.wasLoadedBefore,
+      unloadKind: state.instance.kind,
       refresh: (refreshSignal?: AbortSignal) =>
-        // An enrichment load is an explicit user action: apply live
-        // discovery even if a metadata-change hold is pending.
-        activeHandle.refreshInstance(state.instance, refreshSignal, { forceLive: true }),
+        profile.forceLiveRefresh
+          ? activeHandle.refreshInstance(state.instance, refreshSignal, { forceLive: true })
+          : activeHandle.refreshInstance(state.instance, refreshSignal),
     };
   }
 
@@ -190,30 +234,45 @@ export default async function (pi: ExtensionAPI): Promise<void> {
    * autodetect (engine-independent — no upstream is named or probed).
    * Notify with the two real remedies instead of staying silent.
    * Discovery errors or a missing entry stay quiet: never guess.
+   * Kind-specific only in the discover call, the enriched predicate,
+   * and the message.
    */
-  async function notifyIfStillBare(
+  async function notifyIfStillBare<E extends ProbeEntry>(
     ctx: ExtensionContext,
     state: InstanceState,
     modelId: string,
     signal: AbortSignal | undefined,
+    discover: (options: {
+      baseUrl: string;
+      apiKey?: string;
+      signal?: AbortSignal;
+      timeoutMs: number;
+      log: (message: string) => void;
+    }) => Promise<{ entries: readonly E[]; error: string | null }>,
+    isEnriched: (entry: E) => boolean,
+    message: (modelId: string) => string,
   ): Promise<void> {
-    const raw = await discoverModelsDetailed({
+    const raw = await discover({
       baseUrl: state.instance.baseUrl,
+      apiKey: state.instance.apiKey,
       signal,
       timeoutMs: config.fetchTimeoutMs,
       log: debugLog,
     });
     if (raw.error) return;
     const entry = raw.entries.find((candidate) => candidate.id === modelId);
-    if (!entry || isEnrichedEntry(entry)) return;
-    ctx.ui.notify(
-      `llama-swap ${modelId}: loaded, but the server reported no effort or context data ` +
-        `(non-autodetect upstream). Pin capabilities (context, reasoning_efforts) in ` +
-        `llama-swap's config.yaml, or add a models.json modelOverride — ` +
-        `see docs/troubleshooting.md.`,
-      "info",
-    );
+    if (!entry || isEnriched(entry)) return;
+    ctx.ui.notify(message(modelId), "info");
   }
+
+  const llamaSwapStillBareMessage = (modelId: string): string =>
+    `llama-swap ${modelId}: loaded, but the server reported no effort or context data ` +
+    `(non-autodetect upstream). Pin capabilities (context, reasoning_efforts) in ` +
+    `llama-swap's config.yaml, or add a models.json modelOverride — ` +
+    `see docs/troubleshooting.md.`;
+  const radianceStillBareMessage = (modelId: string): string =>
+    `radiance ${modelId}: loaded, but the server still reported no capabilities. ` +
+    `Declare static capabilities in Radiance's config, or add a models.json modelOverride.`;
 
   /**
    * Reason-specific notification for a failed load, from the outcome's
@@ -222,6 +281,22 @@ export default async function (pi: ExtensionAPI): Promise<void> {
    * generic message. Caller aborts are filtered out by callers before
    * this runs: nothing useful to say when the session is ending.
    */
+  /** Short reason phrase for a load/unload failure, shared by both flows. */
+  function failureDetail(reason: LoadFailureReason | undefined, status?: number): string {
+    switch (reason) {
+      case "timeout":
+        return "timed out";
+      case "aborted":
+        return "aborted";
+      case "http":
+        return `HTTP ${status ?? "error"}`;
+      case "network":
+        return "connection error";
+      default:
+        return "failed";
+    }
+  }
+
   function loadFailureNotification(
     modelId: string,
     outcome: { loadFailure?: LoadFailureReason; loadStatus?: number },
@@ -233,9 +308,8 @@ export default async function (pi: ExtensionAPI): Promise<void> {
           `${Math.round(config.loadTimeoutMs / 1000)}s — skipped`
         );
       case "http":
-        return `llama-swap: failed to load ${modelId} (HTTP ${outcome.loadStatus ?? "error"}) — skipped`;
       case "network":
-        return `llama-swap: failed to load ${modelId} (connection error) — skipped`;
+        return `llama-swap: failed to load ${modelId} (${failureDetail(outcome.loadFailure, outcome.loadStatus)}) — skipped`;
       default:
         return null;
     }
@@ -268,44 +342,34 @@ export default async function (pi: ExtensionAPI): Promise<void> {
       ctx.ui.notify("local providers: extension failed to initialize", "error");
       return null;
     }
-    let modelId = args.trim();
-    let provider: string | undefined;
-    if (!modelId) {
-      if (!ctx.model) {
+    const resolution = resolveUnloadTarget(
+      args,
+      ctx.model ? { id: ctx.model.id, provider: ctx.model.provider } : undefined,
+      localProviderModels(),
+      kind,
+    );
+    if (!resolution.ok) {
+      if (resolution.reason === "no-current-model") {
         ctx.ui.notify(`/${kind}-unload: no current model selected`, "warning");
-        return null;
+      } else if (resolution.reason === "ambiguous") {
+        ctx.ui.notify(
+          `/${kind}-unload: ${args.trim()} is ambiguous across local providers; no unload performed`,
+          "warning",
+        );
+      } else {
+        ctx.ui.notify(
+          `/${kind}-unload: ${args.trim() || ctx.model?.id} is not a registered local ${kind} model; no unload performed`,
+          "warning",
+        );
       }
-      modelId = ctx.model.id;
-      provider = ctx.model.provider;
-    }
-    const targets = localUnloadTargets(modelId, localProviderModels(), provider, kind);
-    if (targets.length === 0) {
-      ctx.ui.notify(
-        `/${kind}-unload: ${modelId} is not a registered local ${kind} model; no unload performed`,
-        "warning",
-      );
       return null;
     }
-    if (targets.length > 1) {
-      ctx.ui.notify(
-        `/${kind}-unload: ${modelId} is ambiguous across local providers; no unload performed`,
-        "warning",
-      );
-      return null;
-    }
-    return targets[0] ?? null;
+    return resolution.target;
   }
 
   function unloadFailureMessage(target: LocalUnloadTarget, result: LoadResult): string {
     if (result.ok) return "";
-    const detail = result.reason === "timeout"
-      ? "timed out"
-      : result.reason === "aborted"
-        ? "aborted"
-        : result.reason === "http"
-          ? `HTTP ${result.status ?? "error"}`
-          : "connection error";
-    return `${target.provider}: could not unload ${target.modelId} (${detail}); it may still be loaded`;
+    return `${target.provider}: could not unload ${target.modelId} (${failureDetail(result.reason, result.status)}); it may still be loaded`;
   }
 
   async function performUnload(
@@ -316,6 +380,13 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     const state = handle?.getState(target.provider);
     if (!state) {
       ctx.ui.notify(`${target.provider}: provider is no longer registered; no unload performed`, "warning");
+      return;
+    }
+    // Re-validate against the live state: the target was resolved before
+    // the confirmation dialog, and a re-registration in between must not
+    // let a stale kind/baseUrl pairing reach the POST.
+    if (state.instance.kind !== target.kind || !state.models.some((model) => model.id === target.modelId)) {
+      ctx.ui.notify(`${target.provider}: ${target.modelId} is no longer a registered ${target.kind} model; no unload performed`, "warning");
       return;
     }
     const key = `${target.provider}\u0000${target.modelId}`;
@@ -387,30 +458,91 @@ export default async function (pi: ExtensionAPI): Promise<void> {
    * session. `markPrompted` is true only for the session-start path:
    * prompt at most once per model ID per extension instance.
    */
+  /** Kind-specific wording and wiring for the shared two-step load
+   * prompt. The dialog/sequencing logic lives once in `selectAndEnrich`;
+   * a kind only supplies its label, prompts, deps, and notices. */
+  interface EnrichFlow {
+    label: string;
+    promptTitle: string;
+    confirmText: (modelId: string) => string;
+    skipNotice: string;
+    loadFailureNotice: (
+      modelId: string,
+      outcome: { loadFailure?: LoadFailureReason; loadStatus?: number },
+    ) => string | null;
+    unloadFailedNotice: (modelId: string) => string;
+    notifyStillBare: (
+      ctx: ExtensionContext,
+      state: InstanceState,
+      modelId: string,
+      signal: AbortSignal | undefined,
+    ) => Promise<void>;
+  }
+
+  /** Exhaustive per-kind dialog wiring. A missing entry is a compile
+   * error, never a silent fallback to another kind's prompts. */
+  const ENRICH_FLOWS: Record<InstanceKind, EnrichFlow> = {
+    radiance: {
+      label: PROVIDER_KINDS.radiance.label,
+      promptTitle: "Load models to discover capabilities?",
+      confirmText: (modelId) =>
+        `Loading ${modelId} once makes Radiance report its capabilities. The load can take ` +
+        `minutes and pin GPU/RAM; it will be unloaded again afterwards. Load now?`,
+      skipNotice: "radiance: left models unloaded; capabilities will be discovered on first use.",
+      loadFailureNotice: (modelId, outcome) =>
+        outcome.loadFailure === "timeout"
+          ? `radiance: load of ${modelId} timed out after ${Math.round(config.loadTimeoutMs / 1000)}s — skipped`
+          : `radiance: failed to load ${modelId} (${failureDetail(outcome.loadFailure, outcome.loadStatus)}) — skipped`,
+      unloadFailedNotice: (modelId) => `radiance: ${modelId} may still be loaded — unload failed`,
+      notifyStillBare: (ctx, state, id, signal) =>
+        notifyIfStillBare(ctx, state, id, signal, discoverRadianceModelsDetailed, isEnrichedRadianceEntry, radianceStillBareMessage),
+    },
+    "llama-swap": {
+      label: PROVIDER_KINDS["llama-swap"].label,
+      promptTitle: "Load models to discover context/efforts?",
+      confirmText: (modelId) =>
+        `Loading ${modelId} once makes llama-swap discover its context size and reasoning ` +
+        `efforts. The load can take minutes and pin GPU/RAM until TTL; it will be ` +
+        `unloaded again afterwards. Load now?`,
+      skipNotice: "llama-swap: left models unloaded; context/efforts will be discovered on first use.",
+      loadFailureNotice: (modelId, outcome) =>
+        loadFailureNotification(modelId, outcome) ??
+        `llama-swap: load of ${modelId} did not refresh the catalog — skipped`,
+      unloadFailedNotice: (modelId) => `llama-swap: ${modelId} may still be loaded — unload failed`,
+      notifyStillBare: (ctx, state, id, signal) =>
+        notifyIfStillBare(ctx, state, id, signal, discoverModelsDetailed, isEnrichedEntry, llamaSwapStillBareMessage),
+    },
+  };
+
+  function flowFor(state: InstanceState): EnrichFlow {
+    return ENRICH_FLOWS[state.instance.kind];
+  }
+
   async function selectAndEnrich(
     ctx: ExtensionContext,
     state: InstanceState,
     ids: string[],
     options: { markPrompted: boolean; onSkipped?: (ids: string[]) => void },
   ): Promise<void> {
+    const flow = flowFor(state);
     if (!handle || ids.length === 0 || !ctx.hasUI) return;
     if (batchesInFlight.has(state.instance.provider)) {
       ctx.ui.notify(
-        `llama-swap: an enrichment batch for ${state.instance.provider} is already running`,
+        `${flow.label}: an enrichment batch for ${state.instance.provider} is already running`,
         "warning",
       );
       return;
     }
-    const deps = enrichDeps(state, ctx.signal);
+    const deps = makeEnrichDeps(state, ctx.signal);
     if (!deps) {
-      ctx.ui.notify("llama-swap: extension failed to initialize", "error");
+      ctx.ui.notify(`${flow.label}: extension failed to initialize`, "error");
       return;
     }
 
     let mode: string | undefined;
     try {
       mode = await ctx.ui.select(
-        "Load models to discover context/efforts?",
+        flow.promptTitle,
         [`Load all (${ids.length})`, "Choose individually", "Skip all"],
         { timeout: DIALOG_TIMEOUT_MS },
       );
@@ -421,7 +553,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
         for (const id of ids) state.promptedIds.add(id);
         options.onSkipped?.(ids);
       }
-      ctx.ui.notify("llama-swap: load prompt failed", "warning");
+      ctx.ui.notify(`${flow.label}: load prompt failed`, "warning");
       return;
     }
     if (mode === undefined || mode === "Skip all") {
@@ -429,10 +561,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
         for (const id of ids) state.promptedIds.add(id);
         options.onSkipped?.(ids);
       }
-      ctx.ui.notify(
-        "llama-swap: left models unloaded; context/efforts will be discovered on first use.",
-        "info",
-      );
+      ctx.ui.notify(flow.skipNotice, "info");
       return;
     }
 
@@ -444,9 +573,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
         try {
           loadIt = await ctx.ui.confirm(
             `Load ${id}?`,
-            `Loading ${id} once makes llama-swap discover its context size and reasoning ` +
-              `efforts. The load can take minutes and pin GPU/RAM until TTL; it will be ` +
-              `unloaded again afterwards. Load now?`,
+            flow.confirmText(id),
             { timeout: DIALOG_TIMEOUT_MS },
           );
         } catch {
@@ -461,7 +588,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
         options.onSkipped?.(ids.filter((id) => !selected.includes(id)));
       }
       if (selected.length === 0) {
-        ctx.ui.notify("llama-swap: no models selected; left unloaded.", "info");
+        ctx.ui.notify(`${flow.label}: no models selected; left unloaded.`, "info");
         return;
       }
     } else {
@@ -489,11 +616,11 @@ export default async function (pi: ExtensionAPI): Promise<void> {
         // The user already chose the models; do not offer them again
         // in this session if the second dialog fails.
         if (options.markPrompted) for (const id of selected) state.promptedIds.add(id);
-        ctx.ui.notify("llama-swap: parallelism prompt failed", "warning");
+        ctx.ui.notify(`${flow.label}: parallelism prompt failed`, "warning");
         return;
       }
       if (choice === undefined) {
-        ctx.ui.notify(`llama-swap: using default parallelism (${config.maxParallelLoads})`, "info");
+        ctx.ui.notify(`${flow.label}: using default parallelism (${config.maxParallelLoads})`, "info");
       } else if (choice.startsWith("In parallel")) {
         maxParallel = parallelCount;
       } else {
@@ -509,44 +636,39 @@ export default async function (pi: ExtensionAPI): Promise<void> {
         ctx.model?.id,
         maxParallel,
         (position, total, modelId) => {
-          ctx.ui.setStatus("llama-swap", `Loading ${position + 1}/${total}: ${modelId}`);
+          ctx.ui.setStatus(flow.label, `Loading ${position + 1}/${total}: ${modelId}`);
         },
       );
       for (let index = 0; index < selected.length; index += 1) {
         const id = selected[index];
         const outcome = outcomes[index];
         if (options.markPrompted) state.promptedIds.add(id);
-        if (outcome.unloadFailed) notifyUnloadFailed(ctx, id);
+        if (outcome.unloadFailed) ctx.ui.notify(flow.unloadFailedNotice(id), "warning");
         if (outcome.preCheckError) {
           ctx.ui.notify(
-            `llama-swap: could not check whether ${id} was already loaded ` +
+            `${flow.label}: could not check whether ${id} was already loaded ` +
               `(${outcome.preCheckError}); probe skipped`,
             "warning",
           );
         } else if (!outcome.ok) {
           if (outcome.loadFailure !== "aborted") {
-            ctx.ui.notify(
-              loadFailureNotification(id, outcome) ??
-                `llama-swap: load of ${id} did not refresh the catalog — skipped`,
-              "error",
-            );
+            ctx.ui.notify(flow.loadFailureNotice(id, outcome) ?? `${flow.label}: load of ${id} did not refresh the catalog — skipped`, "error");
           }
         } else {
-          await notifyIfStillBare(ctx, state, id, ctx.signal);
+          await flow.notifyStillBare(ctx, state, id, ctx.signal);
         }
       }
     } catch {
-      ctx.ui.notify("llama-swap: enrichment batch failed", "error");
+      ctx.ui.notify(`${flow.label}: enrichment batch failed`, "error");
       if (options.markPrompted) for (const id of selected) state.promptedIds.add(id);
     } finally {
       batchesInFlight.delete(state.instance.provider);
-      ctx.ui.setStatus("llama-swap", undefined);
+      ctx.ui.setStatus(flow.label, undefined);
     }
   }
 
   async function promptNewModels(state: InstanceState, ctx: ExtensionContext): Promise<void> {
-    // Radiance never uses llama-swap's load-consent flow.
-    if (state.instance.kind !== "llama-swap" || !config.promptLoad || !handle) return;
+    if (!PROVIDER_KINDS[state.instance.kind].loadOffer || !config.promptLoad || !handle) return;
     let unprompted = [...state.pendingOfferIds].filter((id) => !state.promptedIds.has(id));
     // Skipped new IDs stay skipped across pi restarts (persisted asked
     // flag); only consulted when the cache is on.
@@ -565,168 +687,188 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     });
   }
 
+  /** Re-load config from disk and re-register providers, swapping the
+   * active handle on success. Returns false (restoring the previous
+   * handle) when re-registration fails. */
+  async function reloadHandle(ctx: ExtensionContext, failureNotice: string): Promise<boolean> {
+    if (!handle) return false;
+    const previousHandle = handle;
+    try {
+      const nextConfig = loadConfig({
+        log: (message) => console.error(`[pi-local-llm-harbor] ${message}`),
+      });
+      handle = await registerProviders(pi, nextConfig);
+      config = nextConfig;
+      return true;
+    } catch {
+      handle = previousHandle;
+      ctx.ui.notify(failureNotice, "error");
+      return false;
+    }
+  }
+
+  /** Per-kind setup facts as data: prompt wording, whether the URL is
+   * probed before writing, and the cancel/dismissal semantics. The
+   * shared skeleton below owns the input → normalize → probe → write →
+   * reload flow; kinds only supply these facts. */
+  interface SetupProfile {
+    promptLabel: string;
+    /** Probe `GET /v1/models` before persisting the URL. */
+    probe: boolean;
+    /** Resolve a probe key when no instance exists yet. */
+    probeApiKey?: (agentDir: string) => string | undefined;
+    /** Refuse setup when the instances list owns the URL. */
+    blockWhenHasInstances: boolean;
+    /** Remember dismissal when a standalone setup is cancelled. */
+    dismissOnStandaloneCancel: boolean;
+    /** Accepting the prefilled default persists it (welcome flow). */
+    persistPrefilledDefault: boolean;
+    /** Whether an already-saved URL counts as completed setup. */
+    isExplicitlyConfigured: (agentDir: string) => boolean;
+  }
+
+  const SETUP_PROFILES: Record<InstanceKind, SetupProfile> = {
+    "llama-swap": {
+      promptLabel: "llama-swap base URL",
+      probe: false,
+      blockWhenHasInstances: true,
+      dismissOnStandaloneCancel: true,
+      persistPrefilledDefault: true,
+      isExplicitlyConfigured: isLlamaSwapUrlConfigured,
+    },
+    radiance: {
+      promptLabel: "Radiance base URL (e.g. http://localhost:8181)",
+      probe: true,
+      probeApiKey: resolveRadianceProbeApiKey,
+      blockWhenHasInstances: false,
+      dismissOnStandaloneCancel: false,
+      persistPrefilledDefault: false,
+      isExplicitlyConfigured: () => true,
+    },
+  };
+
   /**
-   * First-start setup popup: ask for the base URL when nothing explicit
-   * is configured (the localhost default does not count). The apiKey is
-   * never asked for — users set it with pi's `/login` (auth.json);
-   * `loadConfig` picks it up read-only. Skipping is remembered so the
-   * popup does not reappear. Saving re-registers from a fresh config.
+   * First-start setup popup: ask for a provider's base URL when nothing
+   * explicit is configured (the localhost default does not count). The
+   * apiKey is never asked for — users set it with pi's `/login`
+   * (auth.json); `loadConfig` picks it up read-only. Saving re-registers
+   * from a fresh config. Kinds with `probe` validate `GET /v1/models`
+   * before persisting.
    */
-  async function runSetup(
+  async function runUrlSetup(
     ctx: ExtensionContext,
-    options: { force?: boolean; fromWelcome?: boolean } = {},
+    options: { kind: InstanceKind; force?: boolean; fromWelcome?: boolean },
   ): Promise<boolean> {
     if (!handle || !ctx.hasUI) return false;
-    if (handle.config.hasInstances) {
-      if (options.force) {
-        ctx.ui.notify("llama-swap: base URL is set via the instances list in settings.json", "info");
+    const { kind, force, fromWelcome } = options;
+    const descriptor = PROVIDER_KINDS[kind];
+    const profile = SETUP_PROFILES[kind];
+    const label = descriptor.label;
+    const agentDir = dirname(handle.config.stateFile);
+    const currentInstance = handle.config.instances.find((instance) => instance.kind === kind);
+    const current = currentInstance?.baseUrl;
+
+    if (profile.blockWhenHasInstances && handle.config.hasInstances) {
+      if (force) {
+        ctx.ui.notify(`${label}: base URL is set via the instances list in settings.json`, "info");
       }
       return false;
     }
-    if (!options.force) {
-      if (handle.config.explicitlyConfigured) return false;
-      if (loadSetupState(handle.config.stateFile).setupDismissed) return false;
+    if (!force) {
+      if (profile.blockWhenHasInstances) {
+        if (handle.config.explicitlyConfigured) return false;
+        if (loadSetupState(handle.config.stateFile).setupDismissed) return false;
+      } else if (current) {
+        return false;
+      }
     }
-    const current = handle.config.instances[0]?.baseUrl;
+
     let input: string | undefined;
     try {
       input = await ctx.ui.input(
-        "llama-swap base URL",
-        current ?? "http://localhost:8080",
+        profile.promptLabel,
+        current ?? descriptor.defaultBaseUrl,
         { timeout: DIALOG_TIMEOUT_MS },
       );
     } catch {
+      if (!profile.dismissOnStandaloneCancel) return false;
       input = undefined;
     }
     if (input === undefined || input.trim() === "") {
-      // A cancelled setup inside the welcome menu returns to the menu; it
-      // does not dismiss the whole welcome flow. The standalone command
-      // retains the old dismiss-and-remember behavior.
-      if (!options.fromWelcome) markSetupDismissed(handle.config.stateFile);
-      ctx.ui.notify(
-        options.fromWelcome
-          ? "llama-swap: setup cancelled — returning to welcome menu"
-          : "llama-swap: kept current configuration",
-        "info",
-      );
+      if (profile.dismissOnStandaloneCancel && !fromWelcome) {
+        // A cancelled setup inside the welcome menu returns to the menu;
+        // it does not dismiss the whole welcome flow. The standalone
+        // command retains the old dismiss-and-remember behavior.
+        markSetupDismissed(handle.config.stateFile);
+        ctx.ui.notify(`${label}: kept current configuration`, "info");
+      } else {
+        ctx.ui.notify(`${label}: setup cancelled — returning to welcome menu`, "info");
+      }
       return false;
     }
     const normalized = normalizeBaseUrl(input);
     if (!normalized) {
-      ctx.ui.notify(`llama-swap: invalid base URL "${input}" — kept current configuration`, "warning");
+      ctx.ui.notify(`${label}: invalid base URL "${input}" — kept current configuration`, "warning");
       return false;
     }
-    if (normalized === current) {
-      if (!options.fromWelcome) markSetupDismissed(handle.config.stateFile);
-      ctx.ui.notify(`llama-swap: already configured for ${normalized}`, "info");
-      if (handle.config.instances[0]?.apiKey === DEFAULT_API_KEY) {
-        const reminder = defaultApiKeyReminder(handle.config.instances[0].provider, "llama-swap");
-        ctx.ui.notify(reminder.message, reminder.type);
-      }
-      // The localhost default is only a fallback, not a completed setup.
-      return handle.config.explicitlyConfigured;
-    }
-    const result = writeSettingsUrl(dirname(handle.config.stateFile), normalized);
-    if (!result.ok) {
-      ctx.ui.notify(`llama-swap: setup failed — ${result.error}`, "error");
-      return false;
-    }
-    const previousHandle = handle;
-    try {
-      const nextConfig = loadConfig({
-        log: (message) => console.error(`[pi-local-llm-harbor] ${message}`),
-      });
-      handle = await registerProviders(pi, nextConfig);
-      config = nextConfig;
-    } catch {
-      handle = previousHandle;
-      ctx.ui.notify("llama-swap: setup saved, but re-registration failed", "error");
-      return false;
-    }
-    ctx.ui.notify(`llama-swap: base URL set to ${normalized}`, "info");
-    if (handle.config.instances[0]?.apiKey === DEFAULT_API_KEY) {
-      const reminder = defaultApiKeyReminder(handle.config.instances[0].provider, "llama-swap");
-      ctx.ui.notify(reminder.message, reminder.type);
-    }
-    return true;
-  }
 
-  /** Radiance setup: prompt for a base URL, probe `GET /v1/models`, and
-   * persist it in the `"radiance"` settings section. No enrichment or
-   * load consent is involved; missing capabilities use fallbacks. */
-  async function runRadianceSetup(
-    ctx: ExtensionContext,
-    options: { force?: boolean } = {},
-  ): Promise<boolean> {
-    if (!handle || !ctx.hasUI) return false;
-    const currentInstance = handle.config.instances.find((instance) => instance.kind === "radiance");
-    const current = currentInstance?.baseUrl;
-    if (!options.force && current) return false;
-    let input: string | undefined;
-    try {
-      input = await ctx.ui.input(
-        "Radiance base URL (e.g. http://localhost:8181)",
-        current ?? "http://localhost:8181",
-        { timeout: DIALOG_TIMEOUT_MS },
-      );
-    } catch {
-      return false;
-    }
-    if (input === undefined || input.trim() === "") {
-      ctx.ui.notify("radiance: setup cancelled — returning to welcome menu", "info");
-      return false;
-    }
-    const normalized = normalizeBaseUrl(input);
-    if (!normalized) {
-      ctx.ui.notify(`radiance: invalid base URL "${input}" — kept current configuration`, "warning");
-      return false;
-    }
-    const probe = await discoverRadianceModelsDetailed({
-      baseUrl: normalized,
-      apiKey: currentInstance?.apiKey ?? process.env.RADIANCE_API_KEY,
-      timeoutMs: handle.config.fetchTimeoutMs,
-      log: (message) => console.error(`[pi-local-llm-harbor] ${message}`),
-    });
-    if (probe.error) {
-      ctx.ui.notify(`radiance: probe failed for ${normalized} — ${probe.error}; kept current configuration`, "warning");
-      return false;
-    }
-    if (probe.entries.length === 0) {
-      ctx.ui.notify(`radiance: no models discovered at ${normalized}; kept current configuration`, "warning");
-      return false;
-    }
-    if (normalized === current) {
-      ctx.ui.notify(`radiance: already configured for ${normalized}`, "info");
-      if (currentInstance?.apiKey === DEFAULT_RADIANCE_API_KEY) {
-        const reminder = defaultApiKeyReminder(currentInstance.provider, "radiance");
-        ctx.ui.notify(reminder.message, reminder.type);
-      }
-      return true;
-    }
-    const result = writeSettingsSectionUrl(dirname(handle.config.stateFile), "radiance", normalized);
-    if (!result.ok) {
-      ctx.ui.notify(`radiance: setup failed — ${result.error}`, "error");
-      return false;
-    }
-    const previousHandle = handle;
-    try {
-      const nextConfig = loadConfig({
+    let probeCount: number | undefined;
+    if (profile.probe) {
+      // Before the URL is written there may be no instance yet: resolve
+      // the probe key the way loadConfig would (env > settings >
+      // auth.json), so `/login <kind>` keys are honored at setup time.
+      const probe = await discoverRadianceModelsDetailed({
+        baseUrl: normalized,
+        apiKey: currentInstance?.apiKey ?? profile.probeApiKey?.(agentDir),
+        timeoutMs: handle.config.fetchTimeoutMs,
         log: (message) => console.error(`[pi-local-llm-harbor] ${message}`),
       });
-      handle = await registerProviders(pi, nextConfig);
-      config = nextConfig;
-    } catch {
-      handle = previousHandle;
-      ctx.ui.notify("radiance: setup saved, but re-registration failed", "error");
+      if (probe.error) {
+        ctx.ui.notify(`${label}: probe failed for ${normalized} — ${probe.error}; kept current configuration`, "warning");
+        return false;
+      }
+      if (probe.entries.length === 0) {
+        ctx.ui.notify(`${label}: no models discovered at ${normalized}; kept current configuration`, "warning");
+        return false;
+      }
+      probeCount = probe.entries.length;
+    }
+
+    if (normalized === current) {
+      // The localhost default is only a fallback, not a completed setup:
+      // from the welcome menu, accepting the prefilled default must still
+      // persist it. Only an explicitly configured URL counts as already
+      // done (global explicitness may come from another kind).
+      const explicit = profile.isExplicitlyConfigured(agentDir);
+      if (!(fromWelcome && profile.persistPrefilledDefault && !explicit)) {
+        if (!fromWelcome && profile.dismissOnStandaloneCancel) {
+          markSetupDismissed(handle.config.stateFile);
+        }
+        ctx.ui.notify(`${label}: already configured for ${normalized}`, "info");
+        if (currentInstance?.apiKey === descriptor.defaultApiKey) {
+          const reminder = defaultApiKeyReminder(currentInstance.provider, kind);
+          ctx.ui.notify(reminder.message, reminder.type);
+        }
+        return explicit;
+      }
+      // Fall through: persist the accepted default below.
+    }
+
+    const result = writeSettingsSectionUrl(agentDir, descriptor.settingsSection, normalized);
+    if (!result.ok) {
+      ctx.ui.notify(`${label}: setup failed — ${result.error}`, "error");
       return false;
     }
+    if (!(await reloadHandle(ctx, `${label}: setup saved, but re-registration failed`))) return false;
     ctx.ui.notify(
-      `radiance: base URL set to ${normalized} (${probe.entries.length} model(s) discovered)`,
+      probeCount !== undefined
+        ? `${label}: base URL set to ${normalized} (${probeCount} model(s) discovered)`
+        : `${label}: base URL set to ${normalized}`,
       "info",
     );
-    const radianceInstance = handle.config.instances.find((instance) => instance.kind === "radiance");
-    if (radianceInstance?.apiKey === DEFAULT_RADIANCE_API_KEY) {
-      const reminder = defaultApiKeyReminder(radianceInstance.provider, "radiance");
+    const savedInstance = handle.config.instances.find((instance) => instance.kind === kind);
+    if (savedInstance?.apiKey === descriptor.defaultApiKey) {
+      const reminder = defaultApiKeyReminder(savedInstance.provider, kind);
       ctx.ui.notify(reminder.message, reminder.type);
     }
     return true;
@@ -784,9 +926,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
         continue;
       }
 
-      const completed = provider === "llama-swap"
-        ? await runSetup(ctx, { force: true, fromWelcome: true })
-        : await runRadianceSetup(ctx, { force: true });
+      const completed = await runUrlSetup(ctx, { kind: provider, force: true, fromWelcome: true });
       if (completed) {
         done.add(provider);
         ctx.ui.notify(
@@ -801,7 +941,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 
   /** Case 1 approval: live metadata differs from the cached snapshot.
    * Yes applies it; no keeps serving the cached catalog until the next
-   * start or an explicit `/llama-swap-refresh`. */
+   * start or an explicit `/harbor-refresh`. */
   async function confirmMismatchApproval(
     ctx: ExtensionContext,
     state: InstanceState,
@@ -822,7 +962,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     }
     if (!approved) {
       ctx.ui.notify(
-        "llama-swap: keeping last known metadata; /llama-swap-refresh to apply live",
+        "llama-swap: keeping last known metadata; /harbor-refresh to apply live",
         "info",
       );
       return;
@@ -831,35 +971,47 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     ctx.ui.notify("llama-swap: refreshed to live metadata", "info");
   }
 
-  /**
-   * On-demand re-offer of every still-bare model (never loaded, or
-   * loaded by a non-autodetect upstream), regardless of `promptLoad`.
-   * One raw discovery per instance + the engine-independent
-   * `isEnrichedEntry` shape check; no prompted-ID bookkeeping.
-   */
-  async function runLoadCommand(ctx: ExtensionContext): Promise<void> {
+  /** On-demand re-offer of every still-bare model of one kind,
+   * regardless of `promptLoad`. One raw discovery per instance + the
+   * kind's bare-entry shape check; no prompted-ID bookkeeping. */
+  async function runLoadCommand(ctx: ExtensionContext, kind: InstanceKind): Promise<void> {
     if (!handle) {
-      ctx.ui.notify("llama-swap: extension failed to initialize", "error");
+      ctx.ui.notify(`${kind}: extension failed to initialize`, "error");
       return;
     }
     if (!ctx.hasUI) {
-      ctx.ui.notify("llama-swap: /llama-swap-load needs an interactive UI", "warning");
+      ctx.ui.notify(`${kind}: /${kind}-load needs an interactive UI`, "warning");
       return;
     }
     for (const state of handle.states.values()) {
-      // Radiance has no bare entries and no load consent; skip it.
-      if (state.instance.kind !== "llama-swap") continue;
-      const raw = await discoverModelsDetailed({
-        baseUrl: state.instance.baseUrl,
-        signal: ctx.signal,
-        timeoutMs: config.fetchTimeoutMs,
-        log: debugLog,
-      });
-      if (raw.error) {
-        ctx.ui.notify(`${state.instance.provider}: ${raw.error}`, "error");
-        continue;
+      if (state.instance.kind !== kind) continue;
+      let bare: string[];
+      if (kind === "radiance") {
+        const raw = await discoverRadianceModelsDetailed({
+          baseUrl: state.instance.baseUrl,
+          apiKey: state.instance.apiKey,
+          signal: ctx.signal,
+          timeoutMs: config.fetchTimeoutMs,
+          log: debugLog,
+        });
+        if (raw.error) {
+          ctx.ui.notify(`${state.instance.provider}: ${raw.error}`, "error");
+          continue;
+        }
+        bare = raw.entries.filter((entry) => !isEnrichedRadianceEntry(entry)).map((entry) => entry.id);
+      } else {
+        const raw = await discoverModelsDetailed({
+          baseUrl: state.instance.baseUrl,
+          signal: ctx.signal,
+          timeoutMs: config.fetchTimeoutMs,
+          log: debugLog,
+        });
+        if (raw.error) {
+          ctx.ui.notify(`${state.instance.provider}: ${raw.error}`, "error");
+          continue;
+        }
+        bare = raw.entries.filter((entry) => !isEnrichedEntry(entry)).map((entry) => entry.id);
       }
-      const bare = raw.entries.filter((entry) => !isEnrichedEntry(entry)).map((entry) => entry.id);
       if (bare.length === 0) {
         ctx.ui.notify(`${state.instance.provider}: all models already discovered`, "info");
       } else {
@@ -868,65 +1020,59 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     }
   }
 
-  pi.registerCommand("llama-swap-refresh", {
-    description: "Re-discover models from llama-swap and re-register providers",
-    handler: async (_args: string, ctx: ExtensionCommandContext): Promise<void> => {
-      if (!handle) {
-        ctx.ui.notify("llama-swap: extension failed to initialize", "error");
-        return;
+  // Per-kind commands, registered from the descriptor table so a new
+  // kind gets load/setup/unload without copy-pasted registrations.
+  for (const descriptor of Object.values(PROVIDER_KINDS)) {
+    const kind = descriptor.kind;
+    pi.registerCommand(`${kind}-load`, {
+      description: `Load bare ${descriptor.label} models (no capabilities yet) to discover their metadata`,
+      handler: async (_args: string, ctx: ExtensionCommandContext): Promise<void> => {
+        await runLoadCommand(ctx, kind);
+      },
+    });
+    pi.registerCommand(`${kind}-setup`, {
+      description: `Configure the ${descriptor.label} base URL (writes settings.json; api key via /login)`,
+      handler: async (_args: string, ctx: ExtensionCommandContext): Promise<void> => {
+        await runUrlSetup(ctx, { kind, force: true });
+      },
+    });
+    pi.registerCommand(`${kind}-unload`, {
+      description: `Unload the current ${descriptor.label} model, or a specified local model (asks first)`,
+      handler: async (args: string, ctx: ExtensionCommandContext): Promise<void> => {
+        const target = unloadTargetFromCommand(ctx, args, kind);
+        if (target) await confirmAndUnload(ctx, target, ctx.signal);
+      },
+    });
+  }
+
+  /** Refresh every registered provider instance (all kinds), applying
+   * live discovery. An explicit refresh is approval for any pending
+   * metadata hold. */
+  async function refreshAllProviders(ctx: ExtensionCommandContext): Promise<void> {
+    if (!handle) {
+      ctx.ui.notify("harbor: extension failed to initialize", "error");
+      return;
+    }
+    const outcomes = await handle.refreshAll(ctx.signal, { forceLive: true });
+    for (const outcome of outcomes) {
+      const state = handle.getState(outcome.instance.provider);
+      if (!state) continue;
+      if (outcome.error) {
+        ctx.ui.notify(`${outcome.instance.provider}: ${outcome.error}`, "error");
+      } else {
+        ctx.ui.notify(
+          `${outcome.instance.provider}: ${outcome.models.length} model(s) discovered`,
+          "info",
+        );
+        drainChanges(ctx, state);
       }
-      // An explicit refresh is approval for any pending metadata hold.
-      const outcomes = await handle.refreshAll(ctx.signal, { forceLive: true });
-      for (const outcome of outcomes) {
-        const state = handle.getState(outcome.instance.provider);
-        if (!state) continue;
-        if (outcome.error) {
-          ctx.ui.notify(`${outcome.instance.provider}: ${outcome.error}`, "error");
-        } else {
-          ctx.ui.notify(
-            `${outcome.instance.provider}: ${outcome.models.length} model(s) discovered`,
-            "info",
-          );
-          drainChanges(ctx, state);
-        }
-      }
-    },
-  });
+    }
+  }
 
-  pi.registerCommand("llama-swap-setup", {
-    description: "Configure the llama-swap base URL (writes settings.json; api key via /login)",
+  pi.registerCommand("harbor-refresh", {
+    description: "Re-discover models from every provider and re-register all of them",
     handler: async (_args: string, ctx: ExtensionCommandContext): Promise<void> => {
-      await runSetup(ctx, { force: true });
-    },
-  });
-
-  pi.registerCommand("radiance-setup", {
-    description: "Configure the Radiance base URL (probes /v1/models; writes settings.json; api key via /login)",
-    handler: async (_args: string, ctx: ExtensionCommandContext): Promise<void> => {
-      await runRadianceSetup(ctx, { force: true });
-    },
-  });
-
-  pi.registerCommand("llama-swap-unload", {
-    description: "Unload the current llama-swap model, or a specified local model (asks first)",
-    handler: async (args: string, ctx: ExtensionCommandContext): Promise<void> => {
-      const target = unloadTargetFromCommand(ctx, args, "llama-swap");
-      if (target) await confirmAndUnload(ctx, target, ctx.signal);
-    },
-  });
-
-  pi.registerCommand("radiance-unload", {
-    description: "Unload the current Radiance model, or a specified local model (asks first)",
-    handler: async (args: string, ctx: ExtensionCommandContext): Promise<void> => {
-      const target = unloadTargetFromCommand(ctx, args, "radiance");
-      if (target) await confirmAndUnload(ctx, target, ctx.signal);
-    },
-  });
-
-  pi.registerCommand("llama-swap-load", {
-    description: "Load bare models (no context/efforts yet) to discover their metadata",
-    handler: async (_args: string, ctx: ExtensionCommandContext): Promise<void> => {
-      await runLoadCommand(ctx);
+      await refreshAllProviders(ctx);
     },
   });
 
@@ -982,6 +1128,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
           log: debugLog,
           load: loadModel,
           unload: unloadModel,
+          unloadKind: "llama-swap",
           refresh: (refreshSignal?: AbortSignal) =>
             activeHandle.refreshInstance(state.instance, refreshSignal, { forceLive: true }),
         },
@@ -1096,7 +1243,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
         ctx.ui.notify(`llama-swap: left ${modelId} unloaded`, "info");
         return;
       }
-      const deps = enrichDeps(state, ctx.signal);
+      const deps = makeEnrichDeps(state, ctx.signal);
       const outcome = deps ? await enrichModel(deps, modelId, ctx.model?.id) : { ok: false };
       if (outcome.unloadFailed) notifyUnloadFailed(ctx, modelId);
       if (outcome.preCheckError) {
@@ -1122,7 +1269,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
         `llama-swap ${modelId}: context ${model?.contextWindow ?? config.contextWindowFallback}`,
         "info",
       );
-      await notifyIfStillBare(ctx, state, modelId, ctx.signal);
+      await notifyIfStillBare(ctx, state, modelId, ctx.signal, discoverModelsDetailed, isEnrichedEntry, llamaSwapStillBareMessage);
     },
   });
 
@@ -1134,7 +1281,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     if (event.model.provider === previous.provider && event.model.id === previous.id) return;
     if (!handle) return;
     const targets = localUnloadTargets(previous.id, localProviderModels(), previous.provider);
-    const target = targets[0];
+    const target = targets.length === 1 ? targets[0] : undefined;
     if (!target) return;
     await confirmAndUnload(ctx, target, ctx.signal);
   });

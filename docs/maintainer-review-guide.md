@@ -31,7 +31,7 @@ pi loads package.json
       → toPiModels()
         → toPiModel()
           → extractEfforts()
-          → buildThinkingLevelMap()
+          → buildThinkingLevelMap() (llama-swap) / buildThinkingLevelMapFromEfforts() (shared, via src/thinking.ts)
       → pi.registerProvider()
 
   → refreshModels callback
@@ -94,28 +94,47 @@ pi loads package.json
 - [extensions/index.ts](../extensions/index.ts): extension factory, provider
   setup, commands, `session_start`, dialogs, batch wiring,
   notifications, and status UI.
-- [src/types.ts](../src/types.ts): raw server entries, instance/resolved
-  configuration types, and pi thinking levels.
+- [src/types.ts](../src/types.ts): shared pi model shape, instance/resolved
+  configuration types, and pi thinking levels (per-kind raw entry types
+  live in each kind's module).
+- [src/providers.ts](../src/providers.ts): the kind registry — descriptor
+  table with behavioral switches, network facts (auth, load/unload
+  request shapes), and config defaults.
+- [src/http.ts](../src/http.ts): shared fetch plumbing — signal+timeout
+  combination, failure classification, and the `GET /v1/models` envelope
+  transport.
+- [src/guards.ts](../src/guards.ts): shared type guards for untrusted JSON.
+- [src/finalize.ts](../src/finalize.ts): shared finalize pipeline (exclude,
+  first-occurrence dedup, mapping, deterministic sort).
+- [src/thinking.ts](../src/thinking.ts): shared thinking-level map builder
+  parameterized by each kind's verified `off` disabling value.
 - [src/config.ts](../src/config.ts): loads and validates settings, environment
   variables, URLs, regexes, numeric values, and timeouts.
 - [src/discover.ts](../src/discover.ts): live `GET /v1/models` discovery,
   aborts/timeouts, and defensive entry parsing.
-- [src/radiance.ts](../src/radiance.ts): separate read-only Radiance discovery,
-  defensive parsing, and pi model mapping.
+- [src/radiance.ts](../src/radiance.ts): separate Radiance parser (discovery,
+  defensive parsing, pi model mapping); admin load/unload via the
+  descriptor, no approval hold.
 - [src/welcome.ts](../src/welcome.ts): pure first-start welcome menu labels
   and choice parsing.
 - [src/efforts.ts](../src/efforts.ts): extracts efforts from the four supported
   server shapes and builds the identity-based thinking-level map.
-- [src/models.ts](../src/models.ts): converts server entries to pi models,
-  handles context/modalities/reasoning, filters and sorts models, and detects
-  usable metadata.
+- [src/models.ts](../src/models.ts): llama-swap entry → pi model mapping
+  (context fallbacks, modalities, reasoning) and bare-entry detection;
+  the shared finalize pipeline lives in `src/finalize.ts`.
 - [src/register.ts](../src/register.ts): registers providers, maintains
-  per-instance refresh state, performs two-phase refresh, and detects
-  new/changed models.
+  per-instance refresh state, performs two-phase refresh via per-kind
+  refresh adapters, and detects new/changed models.
 - [src/load.ts](../src/load.ts): consent-gated load and unload HTTP requests
   with reasoned `LoadResult` failures.
 - [src/enrich.ts](../src/enrich.ts): enrichment and reprobing choreography:
   pre-checks, load, refresh, cleanup unload, keep-loaded decisions, and batches.
+- [src/notify.ts](../src/notify.ts): pure outcome-notice wording
+  (first-load hint vs. raw error, API-key reminders).
+- [src/cache.ts](../src/cache.ts): persistent last-good catalog sidecar —
+  per-kind sections, atomic best-effort writes, bare-entry merge policies.
+- [src/setup.ts](../src/setup.ts): setup/asked-ids state file and the guarded
+  `writeSettingsSectionUrl` settings write.
 
 ### Tests and fixtures
 

@@ -14,7 +14,7 @@ Check the server is up:
 curl -s http://localhost:8080/v1/models
 ```
 
-If it responds, run `/llama-swap-refresh`. If the server was down when pi
+If it responds, run `/harbor-refresh`. If the server was down when pi
 started, the provider is registered but empty — pi starts normally either
 way; the catalog appears on the next refresh. With `LLAMA_SWAP_VERBOSE=1`
 the extension logs discovery failures to stderr. Check `LLAMA_SWAP_URL` /
@@ -95,7 +95,7 @@ silently, by design.
 ## FAQ
 
 **Do I need to restart pi after adding a model to llama-swap's config?**
-No. `/llama-swap-refresh` (or the next `session_start`) picks it up.
+No. `/harbor-refresh` (or the next `session_start`) picks it up.
 The first refresh of a new pi process queues bare models for the
 `session_start` offer (after a llama-swap restart the detection cache
 is gone, so known IDs can be bare again); each model is prompted at

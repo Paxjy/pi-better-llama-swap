@@ -22,6 +22,23 @@ export const PI_THINKING_LEVELS = [
 export type PiThinkingLevel = (typeof PI_THINKING_LEVELS)[number];
 
 /**
+ * Structural mirror of pi's `ProviderChatModelConfig` (the element type
+ * `refreshModels` returns). Pi fills `api`, `provider`, and `baseUrl` from
+ * the registration, so they are deliberately absent here. Kind-agnostic:
+ * every kind's mapper produces this shape.
+ */
+export interface PiModelConfig {
+  id: string;
+  name: string;
+  input: Array<"text" | "image">;
+  cost: { input: number; output: number; cacheRead: number; cacheWrite: number };
+  reasoning: boolean;
+  thinkingLevelMap?: Partial<Record<PiThinkingLevel, string | null>>;
+  contextWindow: number;
+  maxTokens: number;
+}
+
+/**
  * Raw entry from `GET {baseUrl}/v1/models`. Every field is optional and
  * untrusted: llama-swap only reports `capabilities` / `reasoning` when the
  * upstream (llama-server vs Strata) advertises it. Parsers must never assume
@@ -63,9 +80,9 @@ export interface LlamaSwapModelEntry {
   status?: { value?: string };
 }
 
-/** Discovery kind for an instance: llama-swap uses its enrichment/cache
- * flows; Radiance uses a separate, read-only discovery path and never
- * triggers a model load to fill missing metadata. */
+/** Discovery kind for an instance: each kind has its own parser and
+ * cache-fill policy; discovery is always read-only and never triggers
+ * a model load — enrichment loads are consent-gated only. */
 export type InstanceKind = "llama-swap" | "radiance";
 
 /** One discovery instance (llama-swap or Radiance) to register from. */
@@ -107,8 +124,9 @@ export interface ResolvedConfig {
   /** Ask (via ctx.ui.confirm) before loading newly detected models. Default true. */
   promptLoad: boolean;
   /** Persist the last successful discovery in a sidecar cache file so
-   * `/model` survives a llama-swap outage and startup diffs can run.
-   * Default true. When false, no cache or state file is ever touched. */
+   * `/model` survives a provider outage and startup diffs can run
+   * (llama-swap and Radiance alike). Default true. When false, no
+   * cache or state file is ever touched. */
   persistCache: boolean;
   /** Path of the persistent last-good catalog cache file. */
   cacheFile: string;

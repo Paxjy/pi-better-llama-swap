@@ -17,7 +17,9 @@
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { PROVIDER_KINDS, type ProviderKindDescriptor } from "./providers.ts";
 import type { InstanceConfig, InstanceKind, ResolvedConfig } from "./types.ts";
+import { isRecord, type RawRecord } from "./guards.ts";
 
 export const DEFAULT_BASE_URL = "http://localhost:8080";
 export const DEFAULT_PROVIDER = "llama-swap";
@@ -45,12 +47,6 @@ export interface LoadConfigOptions {
   agentDir?: string;
   /** Receives non-secret configuration warnings. */
   log?: (message: string) => void;
-}
-
-type RawRecord = Record<string, unknown>;
-
-function isRecord(value: unknown): value is RawRecord {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function positiveNumber(value: unknown): number | undefined {
@@ -108,11 +104,12 @@ export function normalizeBaseUrl(value: unknown): string | null {
 }
 
 function defaultInstance(): InstanceConfig {
+  const descriptor = PROVIDER_KINDS["llama-swap"];
   return {
-    kind: "llama-swap",
-    baseUrl: DEFAULT_BASE_URL,
-    provider: DEFAULT_PROVIDER,
-    apiKey: DEFAULT_API_KEY,
+    kind: descriptor.kind,
+    baseUrl: descriptor.defaultBaseUrl,
+    provider: descriptor.defaultProvider,
+    apiKey: descriptor.defaultApiKey,
   };
 }
 
@@ -192,6 +189,98 @@ function readAuthApiKey(agentDir: string, providerId: string): string | undefine
   }
 }
 
+/**
+ * Resolve the API key for a Radiance setup probe: env > `radiance` settings
+ * section > pi's `auth.json` (set via `/login <provider>`), mirroring the
+ * precedence `loadConfig` applies once a Radiance URL is configured. Used
+ * before the URL is written, when no Radiance instance exists yet. Returns
+ * `undefined` when no key is configured (the probe then goes keyless).
+ */
+export function resolveRadianceProbeApiKey(
+  agentDir: string,
+  env: Record<string, string | undefined> = process.env,
+): string | undefined {
+  const radianceSettings = readSection(agentDir, "radiance");
+  if (typeof env.RADIANCE_API_KEY === "string" && env.RADIANCE_API_KEY !== "") {
+    return env.RADIANCE_API_KEY;
+  }
+  if (typeof radianceSettings.apiKey === "string" && radianceSettings.apiKey !== "") {
+    return radianceSettings.apiKey;
+  }
+  const provider =
+    typeof env.RADIANCE_PROVIDER === "string" && env.RADIANCE_PROVIDER.trim() !== ""
+      ? env.RADIANCE_PROVIDER.trim()
+      : typeof radianceSettings.provider === "string" && radianceSettings.provider.trim() !== ""
+        ? radianceSettings.provider.trim()
+        : DEFAULT_RADIANCE_PROVIDER;
+  return readAuthApiKey(agentDir, provider);
+}
+
+/** True when a llama-swap base URL was explicitly configured via
+ * `LLAMA_SWAP_URL` or the `settings.json` `url` — the built-in localhost
+ * default does not count. Per-provider, unlike `explicitlyConfigured`,
+ * which also turns true when only Radiance is configured. */
+export function isLlamaSwapUrlConfigured(
+  agentDir: string,
+  env: Record<string, string | undefined> = process.env,
+): boolean {
+  if (typeof env.LLAMA_SWAP_URL === "string" && env.LLAMA_SWAP_URL !== "") return true;
+  const settings = readSection(agentDir, "llama-swap");
+  return typeof settings.url === "string" && settings.url !== "";
+}
+
+/** Build one flat (non-instances) instance for a kind from its settings
+ * section and env vars: env > file > auth.json > descriptor default.
+ * Returns null when no URL is configured — kinds with
+ * `implicitDefault` get the built-in instance from the caller instead. */
+function flatInstanceForKind(
+  descriptor: ProviderKindDescriptor,
+  section: RawRecord,
+  env: Record<string, string | undefined>,
+  agentDir: string,
+  log: (message: string) => void,
+): InstanceConfig | null {
+  let chosenUrl: string | undefined;
+  for (const [source, value] of [
+    [`${descriptor.envPrefix}_URL`, env[`${descriptor.envPrefix}_URL`]],
+    [`settings.json ${descriptor.settingsSection}.url`, section.url],
+  ] as const) {
+    if (typeof value !== "string" || value === "") continue;
+    const normalized = normalizeBaseUrl(value);
+    if (normalized) {
+      chosenUrl = normalized;
+      break;
+    }
+    log(`Ignoring an invalid ${source} (${value}); using the next configured value`);
+  }
+  // Kinds with an implicit default always build an instance (so the
+  // apiKey precedence below applies even unconfigured); other kinds
+  // exist only when a URL is configured.
+  if (!chosenUrl && !descriptor.implicitDefault) return null;
+  const envProvider = env[`${descriptor.envPrefix}_PROVIDER`];
+  const provider =
+    typeof envProvider === "string" && envProvider.trim() !== ""
+      ? envProvider.trim()
+      : typeof section.provider === "string" && section.provider.trim() !== ""
+        ? section.provider.trim()
+        : descriptor.defaultProvider;
+  const maxTokens =
+    positiveNumber(env[`${descriptor.envPrefix}_MAX_TOKENS`]) ??
+    positiveNumber(section.maxTokens) ??
+    (descriptor.instanceMaxTokensDefault ? descriptor.defaultMaxTokens : undefined);
+  return normalizeInstance(
+    {
+      kind: descriptor.kind,
+      url: chosenUrl ?? descriptor.defaultBaseUrl,
+      provider,
+      ...(maxTokens !== undefined ? { maxTokens } : {}),
+      apiKey:
+        env[`${descriptor.envPrefix}_API_KEY`] || section.apiKey || readAuthApiKey(agentDir, provider),
+    },
+    log,
+  );
+}
+
 export function loadConfig(options: LoadConfigOptions = {}): ResolvedConfig {
   const env = options.env ?? process.env;
   const log = options.log ?? (() => {});
@@ -250,80 +339,17 @@ export function loadConfig(options: LoadConfigOptions = {}): ResolvedConfig {
     promptLoad = typeof settings.promptLoad === "boolean" ? settings.promptLoad : true;
     persistCache = typeof settings.persistCache === "boolean" ? settings.persistCache : true;
   } else {
-    // Try URL candidates in precedence order and take the first that
-    // normalizes. An invalid env URL must not shadow a valid settings.url
-    // (or the default) — precedence is for valid values only.
-    let chosenUrl: string | undefined;
-    for (const [source, value] of [
-      ["LLAMA_SWAP_URL", env.LLAMA_SWAP_URL],
-      ["settings.json url", settings.url],
-    ] as const) {
-      if (typeof value !== "string" || value === "") continue;
-      const normalized = normalizeBaseUrl(value);
-      if (normalized) {
-        chosenUrl = normalized;
-        break;
-      }
-      log(`Ignoring an invalid ${source} (${value}); using the next configured value`);
-    }
-    const provider =
-      typeof env.LLAMA_SWAP_PROVIDER === "string" && env.LLAMA_SWAP_PROVIDER.trim() !== ""
-        ? env.LLAMA_SWAP_PROVIDER.trim()
-        : typeof settings.provider === "string" && settings.provider.trim() !== ""
-          ? settings.provider.trim()
-          : DEFAULT_PROVIDER;
-    const flat = normalizeInstance(
-      {
-        url: chosenUrl ?? DEFAULT_BASE_URL,
-        provider,
-        // env > settings > pi's auth.json (set via `/login`) > dummy default.
-        apiKey: env.LLAMA_SWAP_API_KEY || settings.apiKey || readAuthApiKey(agentDir, provider),
-      },
-      log,
-    );
-    instances = [flat ?? defaultInstance()];
-
-    // Radiance is a separate flat section (env > file), not an overlay on
-    // the llama-swap instance. It is added only when explicitly configured;
-    // there is no implicit Radiance default instance.
-    let radianceUrl: string | undefined;
-    for (const [source, value] of [
-      ["RADIANCE_URL", env.RADIANCE_URL],
-      ["settings.json radiance.url", radianceSettings.url],
-    ] as const) {
-      if (typeof value !== "string" || value === "") continue;
-      const normalized = normalizeBaseUrl(value);
-      if (normalized) {
-        radianceUrl = normalized;
-        break;
-      }
-      log(`Ignoring an invalid ${source} (${value}); using the next configured value`);
-    }
-    if (radianceUrl) {
-      const radianceProvider =
-        typeof env.RADIANCE_PROVIDER === "string" && env.RADIANCE_PROVIDER.trim() !== ""
-          ? env.RADIANCE_PROVIDER.trim()
-          : typeof radianceSettings.provider === "string" && radianceSettings.provider.trim() !== ""
-            ? radianceSettings.provider.trim()
-            : DEFAULT_RADIANCE_PROVIDER;
-      const radianceMaxTokens =
-        positiveNumber(env.RADIANCE_MAX_TOKENS) ??
-        positiveNumber(radianceSettings.maxTokens) ??
-        DEFAULT_RADIANCE_MAX_TOKENS;
-      const radiance = normalizeInstance(
-        {
-          kind: "radiance",
-          url: radianceUrl,
-          provider: radianceProvider,
-          maxTokens: radianceMaxTokens,
-          apiKey:
-            env.RADIANCE_API_KEY || radianceSettings.apiKey || readAuthApiKey(agentDir, radianceProvider),
-        },
-        log,
-      );
-      if (radiance && instances.some((instance) => instance.provider === radiance.provider)) {
+    // Flat sections are descriptor-driven: each kind reads its own
+    // section/env prefix (env > file > auth.json > descriptor default).
+    // llama-swap gets the built-in instance when nothing is configured;
+    // Radiance is added only when explicitly configured.
+    const llama = flatInstanceForKind(PROVIDER_KINDS["llama-swap"], settings, env, agentDir, log);
+    instances = [llama ?? defaultInstance()];
+    const radiance = flatInstanceForKind(PROVIDER_KINDS.radiance, radianceSettings, env, agentDir, log);
+    if (radiance) {
+      if (instances.some((instance) => instance.provider === radiance.provider)) {
         log(`Ignoring duplicate provider ID: ${radiance.provider}`);
-      } else if (radiance) {
+      } else {
         instances.push(radiance);
       }
     }
@@ -374,10 +400,13 @@ export function loadConfig(options: LoadConfigOptions = {}): ResolvedConfig {
 
   const explicitlyConfigured = hasInstances
     ? instances.length > 0
-    : (typeof env.LLAMA_SWAP_URL === "string" && env.LLAMA_SWAP_URL !== "") ||
-      (typeof settings.url === "string" && settings.url !== "") ||
-      (typeof env.RADIANCE_URL === "string" && env.RADIANCE_URL !== "") ||
-      (typeof radianceSettings.url === "string" && radianceSettings.url !== "");
+    : Object.values(PROVIDER_KINDS).some((descriptor) => {
+        const section = readSection(agentDir, descriptor.settingsSection);
+        return (
+          (typeof env[`${descriptor.envPrefix}_URL`] === "string" && env[`${descriptor.envPrefix}_URL`] !== "") ||
+          (typeof section.url === "string" && section.url !== "")
+        );
+      });
 
   return {
     instances,
@@ -426,20 +455,19 @@ export function normalizeInstance(
     return null;
   }
   const kind: InstanceKind = raw.kind === "radiance" ? "radiance" : "llama-swap";
+  const descriptor = PROVIDER_KINDS[kind];
   const provider =
     typeof raw.provider === "string" && raw.provider.trim() !== ""
       ? raw.provider.trim()
-      : kind === "radiance"
-        ? DEFAULT_RADIANCE_PROVIDER
-        : DEFAULT_PROVIDER;
+      : descriptor.defaultProvider;
   const apiKey =
     typeof raw.apiKey === "string" && raw.apiKey !== ""
       ? raw.apiKey
-      : kind === "radiance"
-        ? DEFAULT_RADIANCE_API_KEY
-        : DEFAULT_API_KEY;
+      : descriptor.defaultApiKey;
+  // Only kinds with a per-kind maxTokens default get one implicitly;
+  // llama-swap falls back to the global maxTokensFallback instead.
   const maxTokens =
-    positiveNumber(raw.maxTokens) ?? (kind === "radiance" ? DEFAULT_RADIANCE_MAX_TOKENS : undefined);
+    positiveNumber(raw.maxTokens) ?? (descriptor.instanceMaxTokensDefault ? descriptor.defaultMaxTokens : undefined);
   return {
     kind,
     baseUrl,

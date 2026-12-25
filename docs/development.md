@@ -41,7 +41,18 @@ nothing is persisted between runs:
 bash scripts/isolated-pi.sh list     # headless pi --list-models, then cleans up
 bash scripts/isolated-pi.sh ui       # interactive pi in tmux; prints attach/cleanup
 bash scripts/isolated-pi.sh cleanup <dir>  # tear down a `ui` environment
+bash scripts/isolated-pi.sh list --kind radiance  # Radiance-shaped stub catalog
 ```
+
+For the Radiance load offer, run the automated real-pi/tmux scenario:
+
+```bash
+node scripts/radiance-isolated-test.mjs
+```
+
+It accepts the `session_start` load offer for a cold model and verifies
+admin load → refresh → admin unload (no chat probe), with capabilities
+retained after the unload.
 
 For the complete cache lifecycle, run the automated real-pi/tmux scenario:
 
@@ -55,7 +66,7 @@ and verifies the enriched cache. It then restarts both processes and checks
 the restart notice, cached context/thinking values, cache preservation, and
 zero discovery load POSTs. Further phases cover mixed live/cached catalogs,
 new bare IDs and persistent skips, changed live metadata with both mismatch
-approval choices, and `/llama-swap-refresh` live precedence. Everything is
+approval choices, and `/harbor-refresh` live precedence. Everything is
 confined to a temporary agent directory and stub; cleanup is automatic.
 
 Pass `--url <url>` to test against a real llama-swap server instead of
@@ -162,9 +173,9 @@ inference. Status as of the 0.1.0 verification (2026-12-21, pi 1.10.0):
 17. Metadata mismatch against the cache (same ID, changed efforts or
     context) holds the cached catalog at `session_start` until the user
     approves the switch (confirm yes applies live; no keeps cached
-    metadata); `/llama-swap-refresh` and enrichment loads count as
+    metadata); `/harbor-refresh` and enrichment loads count as
     approval. ✅ Verified isolated (hand-seeded stale cache → confirm →
-    No kept cached, `/llama-swap-refresh` applied live); the automated
+    No kept cached, `/harbor-refresh` applied live); the automated
     lifecycle also verifies affirmative approval and live cache updates.
 18. Llama-swap restart case: same ID set, every previously-enriched
     model bare → one restart notice, no load prompt, and cached context/
@@ -206,7 +217,7 @@ inference. Status as of the 0.1.0 verification (2026-12-21, pi 1.10.0):
     models, ask before POSTing, and report failures; `model_select` offers
     to unload only the previous local model, never a cloud model or a
     restored session. ✅ Target filtering and both HTTP routes are unit-tested
-    in `test/load.test.ts` (185 tests total). Isolated pi/tmux verified the
+    in `test/load.test.ts` (190 tests total). Isolated pi/tmux verified the
     llama-swap command’s yes/no paths (including one stub unload POST), the
     previous-local-model prompt, and no prompt for cloud-to-cloud changes.
     ⚠️ Radiance/live unload behavior and no-UI handling are not yet verified;

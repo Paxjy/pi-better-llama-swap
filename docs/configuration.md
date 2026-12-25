@@ -87,10 +87,13 @@ a `RADIANCE_URL` env var or a `radiance.url` is set. Env vars:
 `RADIANCE_URL`, `RADIANCE_PROVIDER` (default `radiance`),
 `RADIANCE_API_KEY` (default `radiance`), `RADIANCE_MAX_TOKENS`
 (default `16384`). The resolved key is sent as `Authorization: Bearer` on
-`GET /v1/models` and chat requests, and is never logged. Radiance never uses
-the llama-swap enrichment, load-consent, approval-hold, or sidecar-cache flows. Reported
-capabilities are mapped; if a cold response omits them, fallbacks and
-`reasoning: false` are used without loading the model. The first chat
+`GET /v1/models` and chat requests, and is never logged. Radiance shares the consent-gated enrichment flow (admin load →
+refresh → admin unload) but has its own parser and no approval hold; it does
+keep a last-good sidecar cache like llama-swap (gated by `persistCache`): a
+cold response that omits `capabilities` reuses the cached capabilities for
+the same ID, keeping the live `max_model_len`. Reported capabilities are
+mapped; if a cold response omits them and no cache entry exists, fallbacks
+and `reasoning: false` are used without loading the model. The first chat
 request loads a cold model. `/radiance-setup` re-runs the
 probe-and-persist popup on demand. When setup resolves the dummy
 default key, it reminds you to run `/login <provider>` (or set
