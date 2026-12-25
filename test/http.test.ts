@@ -84,6 +84,10 @@ test("fetchModelsEnvelope classifies HTTP, malformed, timeout, and fetch-unavail
     baseUrl: "http://x", auth: "none", timeoutMs: 10,
     fetchImpl: ((_url: unknown, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
       init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+      // AbortSignal.timeout timers do not keep the event loop alive, so a
+      // never-resolving fake can drain the loop before the abort fires.
+      // This ref'd fallback guarantees the promise settles either way.
+      setTimeout(() => reject(new DOMException("aborted", "AbortError")), 60);
     })) as typeof fetch,
   });
   assert.equal(timeout.error, "Discovery failed: timed out after 10ms");
