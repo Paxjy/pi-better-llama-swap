@@ -16,14 +16,17 @@ Reported capabilities are mapped; if a cold response omits them, fallbacks and
 
 ## Install
 
+From npm (published):
+
+```bash
+pi install npm:pi-local-llm-harbor
+```
+
 From a local clone (development):
 
 ```bash
 pi install /path/to/pi-local-llm-harbor
 ```
-
-npm publication is a separate release step; the package name is
-`pi-local-llm-harbor` once published.
 
 Requires Node ≥ 22.19 and pi 1.10.0 (the provider API this extension targets).
 The extension is plain TypeScript loaded by pi's jiti — no build step. It has
