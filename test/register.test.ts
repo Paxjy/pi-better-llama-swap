@@ -27,7 +27,7 @@ const FIXTURE = JSON.parse(
 ) as unknown;
 
 const CONFIG: ResolvedConfig = {
-  instances: [{ baseUrl: "http://localhost:8080", provider: "llama-swap", apiKey: "llama-server" }],
+  instances: [{ kind: "llama-swap", baseUrl: "http://localhost:8080", provider: "llama-swap", apiKey: "llama-server" }],
   contextWindowFallback: 128_000,
   maxTokensFallback: 32_768,
   excludePattern: "",
@@ -60,9 +60,10 @@ function fakePi(): { pi: ExtensionAPI; registrations: CapturedRegistration[] } {
   return { pi, registrations };
 }
 
-function stubFetch(handler: (url: string) => Response | Promise<Response>): () => void {
+function stubFetch(handler: (url: string, init?: RequestInit) => Response | Promise<Response>): () => void {
   const original = globalThis.fetch;
-  globalThis.fetch = (async (input: string | URL | Request) => handler(String(input))) as typeof fetch;
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) =>
+    handler(String(input), init)) as typeof fetch;
   return () => {
     globalThis.fetch = original;
   };
@@ -302,6 +303,7 @@ test("refreshInstance reports unknown providers without throwing", async () => {
     const { pi } = fakePi();
     const handle = await registerProviders(pi, CONFIG);
     const outcome = await handle.refreshInstance({
+      kind: "llama-swap",
       baseUrl: "http://localhost:8080",
       provider: "nope",
       apiKey: "k",
@@ -353,7 +355,7 @@ test("multi-instance state is independent when one instance is down", async () =
       ...CONFIG,
       instances: [
         CONFIG.instances[0],
-        { baseUrl: "http://down.example:9000", provider: "llama-swap-2", apiKey: "k" },
+        { kind: "llama-swap", baseUrl: "http://down.example:9000", provider: "llama-swap-2", apiKey: "k" },
       ],
     };
     const { pi, registrations } = fakePi();
@@ -820,6 +822,109 @@ test("duplicate IDs use the first occurrence for enrichment decisions", async ()
     const state = handle.getState("llama-swap");
     assert.equal(state?.pendingRestartNotice, true);
     assert.equal(state?.models[0].contextWindow, 65_536); // cached entry fills the bare first occurrence
+  } finally {
+    restore();
+  }
+});
+
+const RADIANCE_FIXTURE = JSON.parse(
+  readFileSync(new URL("./fixtures/radiance-models.json", import.meta.url), "utf8"),
+) as unknown;
+
+const RADIANCE_CONFIG: ResolvedConfig = {
+  ...CONFIG,
+  instances: [{ kind: "radiance", baseUrl: "http://localhost:8181", provider: "radiance", apiKey: "radiance", maxTokens: 16384 }],
+};
+
+test("Radiance registration maps max_model_len, efforts, and input", async () => {
+  const restore = stubFetch(() => jsonResponse(RADIANCE_FIXTURE));
+  try {
+    const { pi, registrations } = fakePi();
+    const handle = await registerProviders(pi, RADIANCE_CONFIG);
+    assert.equal(registrations.length, 1);
+    assert.equal(registrations[0].name, "radiance");
+    assert.equal(registrations[0].config.baseUrl, "http://localhost:8181/v1");
+    const models = registrations[0].config.models as Array<{
+      contextWindow: number;
+      maxTokens: number;
+      thinkingLevelMap?: Record<string, string | null>;
+    }>;
+    assert.equal(models.length, 1);
+    assert.equal(models[0].contextWindow, 262144);
+    assert.equal(models[0].maxTokens, 16384);
+    assert.deepEqual(models[0].thinkingLevelMap, {
+      off: "none",
+      minimal: "minimal",
+      low: "low",
+      medium: "medium",
+      high: "high",
+      xhigh: "xhigh",
+    });
+    const state = handle.getState("radiance");
+    assert.equal(state?.pendingOfferIds.size, 0);
+    assert.equal(state?.hasBaseline, true);
+  } finally {
+    restore();
+  }
+});
+
+test("Radiance discovery sends the configured API key", async () => {
+  let authorization: string | null = null;
+  const restore = stubFetch((_url, init) => {
+    authorization = new Headers(init?.headers).get("authorization");
+    return jsonResponse(RADIANCE_FIXTURE);
+  });
+  try {
+    const { pi } = fakePi();
+    await registerProviders(pi, RADIANCE_CONFIG);
+    assert.equal(authorization, "Bearer radiance");
+  } finally {
+    restore();
+  }
+});
+
+test("Radiance live refresh applies changed metadata immediately without a hold", async () => {
+  let live = RADIANCE_FIXTURE;
+  const restore = stubFetch(() => jsonResponse(live));
+  try {
+    const { pi } = fakePi();
+    const handle = await registerProviders(pi, RADIANCE_CONFIG);
+    const changed = JSON.parse(JSON.stringify(RADIANCE_FIXTURE)) as { data: Array<Record<string, unknown>> };
+    changed.data[0].max_model_len = 131072;
+    (changed.data[0].capabilities as Record<string, unknown>).reasoning_efforts = ["low", "high"];
+    live = changed;
+    const outcome = await handle.refreshInstance(RADIANCE_CONFIG.instances[0]);
+    assert.equal(outcome.held, false);
+    assert.equal(outcome.mismatchPending, false);
+    assert.equal(outcome.error, null);
+    assert.equal(outcome.models[0].contextWindow, 131072);
+    assert.deepEqual(outcome.models[0].thinkingLevelMap, {
+      off: null,
+      minimal: null,
+      low: "low",
+      medium: null,
+      high: "high",
+    });
+    const state = handle.getState("radiance");
+    assert.equal(state?.pendingOfferIds.size, 0);
+  } finally {
+    restore();
+  }
+});
+
+test("Radiance discovery failure serves the last good catalog", async () => {
+  let failing = false;
+  const restore = stubFetch(() => (failing ? new Response("down", { status: 500 }) : jsonResponse(RADIANCE_FIXTURE)));
+  try {
+    const { pi } = fakePi();
+    const handle = await registerProviders(pi, RADIANCE_CONFIG);
+    failing = true;
+    const outcome = await handle.refreshInstance(RADIANCE_CONFIG.instances[0]);
+    assert.notEqual(outcome.error, null);
+    assert.equal(outcome.models.length, 0);
+    const state = handle.getState("radiance");
+    assert.equal(state?.models.length, 1);
+    assert.equal(state?.lastError, outcome.error);
   } finally {
     restore();
   }

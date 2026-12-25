@@ -1,8 +1,10 @@
-# pi-better-llama-swap — Agent Instructions
+# pi-local-llm-harbor — Agent Instructions
 
-Pi harness extension that auto-discovers models from llama-swap (`GET {baseUrl}/v1/models`)
-and registers them in pi's `/model`, generating each model's `thinkingLevelMap` from the
-effort data the server reports — so `/thinking` only ever offers valid reasoning efforts.
+Pi harness extension that discovers LLM providers (`GET {baseUrl}/v1/models`)
+and registers their models in pi's `/model`, generating each model's
+`thinkingLevelMap` from the effort data the server reports — so `/thinking`
+only ever offers valid reasoning efforts. Llama-swap and Radiance are supported
+as separate provider kinds.
 
 **Read [`docs/how-it-works.md`](docs/how-it-works.md) first** — it explains the lifecycle,
 live API samples, mapping rules, and refresh scenarios. Acceptance criteria live in
@@ -56,14 +58,16 @@ relying on them.
 ├── src/
 │   ├── types.ts       # shared types only: raw /v1/models shape, resolved config
 │   ├── config.ts      # config file + env loading, validation, precedence
-│   ├── discover.ts    # GET /v1/models: fetch, timeout, defensive parsing
-│   ├── load.ts        # consent-gated model load (minimal chat request; never in discovery)
+│   ├── discover.ts    # GET /v1/models: fetch, timeout, defensive parsing (llama-swap)
+│   ├── radiance.ts    # Radiance kind: separate GET /v1/models parser + pi mapping; missing capabilities use fallbacks
+│   ├── load.ts        # consent-gated load/unload, provider routes, local-target filtering
 │   ├── enrich.ts      # load/unload sequencing (keep-loaded decision; pi-free, injected deps)
 │   ├── efforts.ts     # effort extraction + thinkingLevelMap construction (pure)
 │   ├── models.ts      # llama-swap entry → pi-ai Model mapping (pure)
 │   ├── notify.ts      # outcome-notice wording (first-load hint vs. raw error, pure)
 │   ├── cache.ts       # persistent last-good catalog sidecar (pi-free, atomic writes)
 │   ├── setup.ts       # setup/asked-ids state file + guarded settings.json url write
+│   ├── welcome.ts     # pure first-start welcome menu labels and choice parsing
 │   └── register.ts    # pi-facing: ResolvedConfig → pi.registerProvider calls
 ├── scripts/           # disposable isolated pi + stub llama-swap harness (not published)
 │   ├── isolated-pi.sh     # list / ui / cleanup against a throwaway agent dir
@@ -78,8 +82,10 @@ relying on them.
 │   ├── efforts.test.ts
 │   ├── models.test.ts
 │   ├── notify.test.ts
+│   ├── radiance.test.ts
 │   ├── cache.test.ts
 │   ├── setup.test.ts
+│   ├── welcome.test.ts
 │   ├── register.test.ts
 │   └── fixtures/      # recorded real /v1/models payloads (see "Testing")
 └── .gitignore
@@ -87,8 +93,10 @@ relying on them.
 
 Keep `src/` pure and pi-free where possible (no `ExtensionAPI` imports in `types.ts`,
 `config.ts`, `discover.ts`, `efforts.ts`, `models.ts`, `notify.ts`, `cache.ts`,
-`setup.ts`) so the logic is unit-testable without pi.
+`setup.ts`, `welcome.ts`) so the logic is unit-testable without pi.
 Only `extensions/index.ts` and `src/register.ts` may import pi types.
+`src/radiance.ts` is pi-free too: Radiance is a separate `kind` with its
+own parser/mapping, never by extending the llama-swap parsers.
 
 ### Adding new files
 
@@ -130,10 +138,11 @@ and its own `test/` file). When adding one, all of the following apply:
   `context.publish({ persist })` (pi's store needs full pi-ai `Model` objects; migration
   there is a future decision, not a current one). Hand-maintained `models.json`
   `modelOverrides` must keep applying on top of refresh — do not fight them.
-- **Discovery must not load models.** Only `GET /v1/models` in `refreshModels` and the
-  factory. The sole exception is the consent-gated load prompt (see "New-model load prompt"
-  below): an explicit `ctx.ui.confirm()` yes from the user, in a command/`session_start`
-  handler only, never during discovery. Include models regardless of `status.value`
+- **Discovery must not load or unload models.** Only `GET /v1/models` in `refreshModels`
+  and the factory. POSTs are confined to explicit consent-gated flows: the enrichment
+  load and its cleanup unload (see "New-model load prompt" below), the explicit local
+  unload commands, and the `model_select` unload confirmation. Never issue one during
+  discovery. Include models regardless of `status.value`
   (`loaded`/`unloaded`) — pi hides unloaded models only when auth is missing, not because of
   status.
 - **Never invent reasoning efforts.** Map only effort words the server reports. For pi 1.10.0,
@@ -245,7 +254,7 @@ and its own `test/` file). When adding one, all of the following apply:
 
 ## Packaging & workflow
 
-- `package.json`: name `pi-better-llama-swap`, `"type": "module"`, `engines.node >= 22.19`,
+- `package.json`: name `pi-local-llm-harbor`, `"type": "module"`, `engines.node >= 22.19`,
   `pi.extensions: ["./extensions/index.ts"]`, `files` limited to `extensions/`, `src/`, `README.md`,
   `LICENSE`. Semver; keep a `CHANGELOG.md` from the first release.
 - Before editing user config (`~/.pi/agent/settings.json`, `models.json`), back it up with a
@@ -292,8 +301,8 @@ bare. The extension may offer to load it — but only with explicit user consent
   detection cache is gone, so enriched models are bare again. Prompt at most
   once per model ID per extension instance (pi recreates the instance on session
   replacement), whether or not the user says yes.
-- **Prompting happens only in `session_start` / command handlers** (they have
-  `ctx.ui.select`/`confirm`; `refreshModels` does not). The prompt is two-step
+- **Load prompting happens only in `session_start` / command handlers** (they have
+  `ctx.ui.select`/`confirm`; `refreshModels` does not). The load prompt is two-step
   (see `extensions/index.ts:selectAndEnrich`): first *which* models — load all,
   choose individually (one `confirm` per model), or skip all — then, for two or
   more, *how* — sequential vs parallel. All dialogs, including per-model
@@ -333,6 +342,16 @@ bare. The extension may offer to load it — but only with explicit user consent
   `load.ts` is network-only with injectable `fetch` and unit tests in
   `test/load.test.ts` (assert the exact request shapes, abort handling, and
   reasoned failure results).
+- **Explicit local unload and model-change confirmation:** `/llama-swap-unload
+  [modelId]` and `/radiance-unload [modelId]` unload the current selected model
+  when the ID is omitted, or a named model belonging to that provider. Every
+  unload asks for confirmation first; omitting the ID never targets a cloud
+  model. On `model_select`, the extension offers to unload `previousModel`
+  only when it resolves to a registered llama-swap or Radiance model. Changes
+  from cloud/unknown providers and session restores do not prompt. Radiance
+  uses `POST {root}/admin/models/{modelId}/unload` (200 or 202); llama-swap
+  retains `POST {root}/api/models/unload/{modelId}`. Discovery never performs
+  either unload.
 - **Same ID, changed efforts — approval-gated hold at startup, notify later.**
   The first successful refresh seeds its diffing baseline from the persisted
   cache snapshot, so changes since the last pi session are detected. A
@@ -348,7 +367,7 @@ bare. The extension may offer to load it — but only with explicit user consent
 - **Persistent last-good cache; session state is bookkeeping only.** With
   `persistCache` on (default), `src/cache.ts` stores the last successful
   discovery (raw entries + timestamp, keyed by baseUrl) in
-  `{agentDir}/pi-better-llama-swap-cache.json`, atomically, after every
+  legacy `{agentDir}/pi-better-llama-swap-cache.json` filename, atomically, after every
   successful discovery. The `allowNetwork: false` phase and the factory
   fallback restore it when no in-memory catalog exists, so `/model` survives
   a llama-swap outage across pi restarts; the warning names the cache age.
@@ -409,11 +428,15 @@ here and in `docs/` in the same commit.
 - **Config file schema** (`"llama-swap"` key in `settings.json`): flat legacy fields
   `url`, `provider`, `apiKey`, `contextWindow`, `maxTokens`, `exclude`,
   `promptLoad`, `persistCache`, plus optional
-  `instances: [{ url, provider, apiKey? }]`. If `instances` is present it defines the
+  `instances: [{ url, provider, apiKey?, kind?, maxTokens? }]`. If `instances` is present it defines the
   structure and env vars do not apply (except `persistCache` reads the file only);
   otherwise env vars overlay the flat fields. Env vars `LLAMA_SWAP_TIMEOUT_MS`,
   `LLAMA_SWAP_LOAD_TIMEOUT_MS`, `LLAMA_SWAP_VERBOSE`, `LLAMA_SWAP_PERSIST_CACHE`,
   and `LLAMA_SWAP_MAX_PARALLEL_LOADS` exist; there is no `LLAMA_SWAP_INSTANCES`.
+  Radiance is a separate kind: a `"radiance"` section (`url`, `provider`, `apiKey?`,
+  `maxTokens?`) or `kind: "radiance"` instance entries, with env vars `RADIANCE_URL`,
+  `RADIANCE_PROVIDER`, `RADIANCE_API_KEY`, `RADIANCE_MAX_TOKENS` (default 16384).
+  Radiance has no implicit default instance and no enrichment/hold/cache flows.
 - **Agent dir without pi imports:** `process.env.PI_CODING_AGENT_DIR` (expand a leading
   `~`) ?? `~/.pi/agent`. (`--agent-dir` sets the same env var at startup.) Read it at
   `loadConfig()` call time, not at module load.

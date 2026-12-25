@@ -8,7 +8,7 @@ name: Publish to npm
 # is bumped first. Publishing uses npm OIDC trusted publishing (no
 # token secret): register this workflow once as a trusted publisher
 # on the package's npmjs.com settings page (Repository:
-# Paxjy/pi-better-llama-swap, Workflow file: publish.yml) with
+# Paxjy/pi-local-llm-harbor, Workflow file: publish.yml) with
 # "allow npm publish" checked. See docs/development.md "Publishing".
 
 on:
@@ -51,7 +51,7 @@ jobs:
         id: publish
         run: |
           PKG_VERSION="$(node -p "require('./package.json').version")"
-          if npm view "pi-better-llama-swap@$PKG_VERSION" version >/dev/null 2>&1; then
+          if npm view "pi-local-llm-harbor@$PKG_VERSION" version >/dev/null 2>&1; then
             echo "$PKG_VERSION is already published; bumping the patch version."
             npm version patch --no-git-tag-version
             # npm version updates package.json only; keep the lockfile in sync.
@@ -61,7 +61,7 @@ jobs:
           fi
           echo "version=$PKG_VERSION" >> "$GITHUB_OUTPUT"
           npm pack --pack-destination "$RUNNER_TEMP"
-          ARTIFACT="$RUNNER_TEMP/pi-better-llama-swap-${PKG_VERSION}.tgz"
+          ARTIFACT="$RUNNER_TEMP/pi-local-llm-harbor-${PKG_VERSION}.tgz"
           test -f "$ARTIFACT"
           echo "artifact=$ARTIFACT" >> "$GITHUB_OUTPUT"
           npm publish --provenance
@@ -88,7 +88,7 @@ jobs:
           {
             echo "## Automated release"
             echo
-            echo "pi-better-llama-swap ${VERSION} was built and published by GitHub Actions."
+            echo "pi-local-llm-harbor ${VERSION} was built and published by GitHub Actions."
             echo
             echo "The npm tarball is attached. See CHANGELOG.md for details."
           } > "$NOTES"

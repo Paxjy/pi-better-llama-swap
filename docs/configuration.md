@@ -4,7 +4,7 @@ The extension is configured from a `"llama-swap"` section in pi's
 `settings.json` plus environment variables. Precedence is
 **environment variable > config file > built-in default**. The extension
 never writes your config files, with one narrow exception: the
-first-start setup popup (see below) merges `url` into the
+first-start setup flow (see below) merges `url` into the
 `"llama-swap"` section of `settings.json` after you explicitly save it
 in the dialog — with a timestamped backup and an atomic rename. It
 never asks for or writes an apiKey.
@@ -65,6 +65,44 @@ file settings (`contextWindow`, `maxTokens`, `exclude`, `promptLoad`,
 including `LLAMA_SWAP_PERSIST_CACHE`, which reads the file only in
 this mode.
 
+## Radiance instances
+
+Radiance is a separate discovery kind, not a llama-swap instance. It is
+configured with a `"radiance"` section (env > file) alongside the
+llama-swap section, or as an `instances` entry with `"kind":
+"radiance"`:
+
+```json
+{
+  "radiance": {
+    "url": "http://localhost:8181",
+    "provider": "radiance",
+    "maxTokens": 16384
+  }
+}
+```
+
+Radiance has no implicit default instance: it is registered only when
+a `RADIANCE_URL` env var or a `radiance.url` is set. Env vars:
+`RADIANCE_URL`, `RADIANCE_PROVIDER` (default `radiance`),
+`RADIANCE_API_KEY` (default `radiance`), `RADIANCE_MAX_TOKENS`
+(default `16384`). The resolved key is sent as `Authorization: Bearer` on
+`GET /v1/models` and chat requests, and is never logged. Radiance never uses
+the llama-swap enrichment, load-consent, approval-hold, or sidecar-cache flows. Reported
+capabilities are mapped; if a cold response omits them, fallbacks and
+`reasoning: false` are used without loading the model. The first chat
+request loads a cold model. `/radiance-setup` re-runs the
+probe-and-persist popup on demand. When setup resolves the dummy
+default key, it reminds you to run `/login <provider>` (or set
+`RADIANCE_API_KEY`); setup never asks for the key itself.
+
+Explicit unloads are separate from discovery: `/llama-swap-unload [modelId]`
+and `/radiance-unload [modelId]` ask before unloading the current model or a
+named local model. Changing away from a local model also offers an unload
+through pi's `model_select` event. Cloud providers and session restores do
+not prompt. The Radiance unload uses `POST /admin/models/:name/unload` and
+therefore needs the configured API key when authentication is enabled.
+
 ## Settings reference
 
 `url` must be the root URL **without** `/v1` (the extension appends it)
@@ -103,8 +141,9 @@ Notes:
   pi's to resolve for chat traffic and are ignored by the extension's
   load/unload requests. It is never logged, and the extension never
   writes it — set a real key with `/login <provider>` instead.
-- `persistCache` writes the last successful discovery to
-  `{agentDir}/pi-better-llama-swap-cache.json` (keyed by `baseUrl`)
+- `persistCache` writes the last successful discovery to the legacy
+  `{agentDir}/pi-better-llama-swap-cache.json` filename (retained for
+  compatibility; keyed by `baseUrl`)
   and a small state file (`pi-better-llama-swap-state.json`) holding
   the setup-dismissal flag and already-asked load prompts. On a fresh
   pi start with no in-memory catalog, `/model` is populated from the
@@ -144,24 +183,31 @@ Notes:
   when the dialog is dismissed. With an `instances` config, set the file
   key `maxParallelLoads`; environment variables are ignored in that mode.
 
-## First-start setup
+## First-start welcome menu
 
-When no base URL is configured anywhere — no `LLAMA_SWAP_URL`, no
-`settings.url`, no `instances` (the built-in `localhost:8080` default
-does not count) — the first `session_start` shows one input asking for
-the base URL. Saving writes `url` into the `"llama-swap"` section of
-`settings.json` (timestamped backup first, atomic rename, all other
-keys preserved) and re-registers providers from the fresh config.
-Skipping or dismissing records a dismissal so the popup does not
-reappear at later starts. `/llama-swap-setup` re-runs the popup on
-demand; it is skipped entirely when an `instances` list is configured.
+When no provider is explicitly configured — no `LLAMA_SWAP_URL`, no
+`settings.url`, no `RADIANCE_URL`, no `radiance.url`, and no `instances`
+(the built-in `localhost:8080` default does not count) — the first
+`session_start` shows a welcome menu instead of a single input. The menu
+offers **llama-swap**, **Radiance**, **More providers — coming soon**,
+and **Skip / close**.
 
-The apiKey is never part of this flow. Local llama-swap instances
-ignore authentication, so a dummy key works; if your instance does
-require one, run `/login <provider>` (e.g. `/login llama-swap`) and
-the extension picks the key up read-only from `auth.json` — see the
-`apiKey` note above. The popup hints at this when no key is
-resolvable anywhere.
+Choose a provider to open its setup input. A successful setup writes the
+URL (timestamped backup first, atomic rename, all other keys preserved),
+re-registers providers, and returns to the menu with a green ✅ tick.
+A cancelled or failed setup returns to the menu without a tick. Choosing
+**More providers — coming soon** returns to the menu too. **Skip / close**
+or dismissing the menu records a dismissal so it does not reappear at
+later starts. `/llama-swap-setup` and `/radiance-setup` re-run individual
+setups on demand; llama-swap setup is skipped when an `instances` list is
+configured.
+
+The apiKey is never part of this flow. Local llama-swap instances ignore
+authentication, so a dummy key works; if your instance requires one, run
+`/login <provider>` (e.g. `/login llama-swap`) and the extension picks the
+key up read-only from `auth.json`. Neither provider setup nor the welcome
+menu loads or unloads a model; any later llama-swap load offer still
+requires separate explicit consent.
 
 ## Overriding one model
 

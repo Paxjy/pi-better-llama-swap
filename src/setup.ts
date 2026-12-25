@@ -7,13 +7,14 @@
  *
  * Two files are involved:
  *  - the extension-owned state file (`{agentDir}/pi-better-llama-swap-state.json`):
- *    setup-dismissed flag and per-baseUrl `askedIds` (new models the user
- *    was offered a load prompt for and skipped). Bookkeeping only — no
+ *    setup/welcome-dismissed flag and per-baseUrl `askedIds` (new models
+ *    the user was offered a load prompt for and skipped). Bookkeeping only — no
  *    user configuration, no secrets.
- *  - `settings.json`: only ever touched by `writeSettingsUrl`, which
- *    merges a single `url` value into the `"llama-swap"` section after
- *    taking a timestamped backup. The apiKey is never written anywhere
- *    by the extension — users set it with pi's `/login` (auth.json).
+ *  - `settings.json`: only ever touched by `writeSettingsSectionUrl`, which
+ *    merges a single `url` value into a named section (`"llama-swap"` or
+ *    `"radiance"`) after taking a timestamped backup. The apiKey is never
+ *    written anywhere by the extension — users set it with `/login <provider>`
+ *    (auth.json).
  */
 
 import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -23,7 +24,7 @@ export const SETUP_STATE_VERSION = 1;
 
 export interface SetupState {
   version: number;
-  /** True once the user skipped/dismissed the first-start setup popup. */
+  /** True once the user skipped/dismissed the first-start welcome/setup flow. */
   setupDismissed: boolean;
   /** Per baseUrl: model IDs already offered a load prompt and skipped. */
   askedIds: Record<string, string[]>;
@@ -78,7 +79,7 @@ function saveSetupState(stateFile: string, state: SetupState): boolean {
   }
 }
 
-/** Record that the first-start setup popup was skipped/dismissed. */
+/** Record that the first-start welcome/setup flow was skipped/dismissed. */
 export function markSetupDismissed(stateFile: string): boolean {
   const state = loadSetupState(stateFile);
   if (state.setupDismissed) return true;
@@ -119,13 +120,17 @@ export function pruneAskedIds(
 export type WriteSettingsUrlResult = { ok: true } | { ok: false; error: string };
 
 /**
- * Guarded read-modify-write of `settings.json`: set
- * `"llama-swap".url`, preserving every other key (including the rest of
- * the section). Takes a timestamped backup first and writes atomically.
- * Refuses to touch a malformed file or a non-object `"llama-swap"`
- * section rather than clobbering user configuration. Never throws.
+ * Guarded read-modify-write of `settings.json`: set `<section>.url`,
+ * preserving every other key (including the rest of the section). Takes a
+ * timestamped backup first and writes atomically. Refuses to touch a
+ * malformed file or a non-object section rather than clobbering user
+ * configuration. Never throws.
  */
-export function writeSettingsUrl(agentDir: string, url: string): WriteSettingsUrlResult {
+export function writeSettingsSectionUrl(
+  agentDir: string,
+  section: string,
+  url: string,
+): WriteSettingsUrlResult {
   const path = join(agentDir, "settings.json");
   let parsed: RawRecord = {};
   if (existsSync(path)) {
@@ -146,11 +151,11 @@ export function writeSettingsUrl(agentDir: string, url: string): WriteSettingsUr
       return { ok: false, error: "could not back up settings.json before writing" };
     }
   }
-  const section = parsed["llama-swap"];
-  if (section !== undefined && !isRecord(section)) {
-    return { ok: false, error: 'the "llama-swap" section in settings.json is not an object' };
+  const sectionValue = parsed[section];
+  if (sectionValue !== undefined && !isRecord(sectionValue)) {
+    return { ok: false, error: `the "${section}" section in settings.json is not an object` };
   }
-  parsed["llama-swap"] = { ...(isRecord(section) ? section : {}), url };
+  parsed[section] = { ...(isRecord(sectionValue) ? sectionValue : {}), url };
   if (!existsSync(agentDir)) mkdirSync(agentDir, { recursive: true });
   try {
     const tmp = `${path}.tmp-${process.pid}`;
@@ -163,4 +168,9 @@ export function writeSettingsUrl(agentDir: string, url: string): WriteSettingsUr
       error: `could not write settings.json (${error instanceof Error ? error.message : "unknown error"})`,
     };
   }
+}
+
+/** Write the llama-swap section's `url`; see `writeSettingsSectionUrl`. */
+export function writeSettingsUrl(agentDir: string, url: string): WriteSettingsUrlResult {
+  return writeSettingsSectionUrl(agentDir, "llama-swap", url);
 }

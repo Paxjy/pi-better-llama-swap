@@ -62,6 +62,21 @@ a row is covered on inference.
 | B12 | Duplicate model IDs in payload | Unit | No crash; deterministic handling | ✅ | `test/models.test.ts`: first occurrence wins, single entry |
 | B13 | Server down at pi startup | Live | Pi starts, empty provider | ✅ | Acceptance #6 (dead-port URL) |
 
+## Radiance discovery
+
+| ID | Scenario / error | Layer | Expected behavior | Status | How to run |
+|---|---|---|---|---|---|
+| R1 | Live Radiance fixture (resident) | Unit | `max_model_len` → context, efforts → map incl. `off: "none"`, image input | ✅ | `test/radiance.test.ts`, `test/fixtures/radiance-models.json` |
+| R2 | Cold entry | Unit | Maps identically to resident; no enrichment needed | ✅ | `test/radiance.test.ts` |
+| R3 | Missing efforts / `max_model_len` | Unit | Fallbacks; `reasoning: false`, no map | ✅ | `test/radiance.test.ts` |
+| R4 | HTTP error / malformed envelope | Unit | `[]`, no throw | ✅ | `test/radiance.test.ts` |
+| R5 | Live `pi --list-models` via `RADIANCE_URL` | Live | `radiance` provider, 262.1K/16.4K, thinking+images | ✅ | Disposable `--agent-dir` + `-e` (development.md #10) |
+| R6 | Live refresh changes metadata | Unit | Applies immediately; no hold, no load offers | ✅ | `test/register.test.ts` |
+| R7 | Discovery failure | Unit | Last good in-memory catalog served | ✅ | `test/register.test.ts` |
+| R8 | `kind: "radiance"` config (flat section, env, instances) | Unit | Separate instance; defaults provider/apiKey/maxTokens 16384 | ✅ | `test/config.test.ts` |
+| R9 | Cold response omits capabilities | Live + Unit | Context/max-token fallbacks; reasoning/images disabled; no load to fill them | ✅ | Live cold discovery and `test/radiance.test.ts` fallback case |
+| R10 | Authenticated Radiance discovery | Unit + Live | Bearer key is sent on `GET /v1/models`; pi lists the model; no load/unload | ✅ | `test/radiance.test.ts`, `test/register.test.ts`; disposable pi with `RADIANCE_API_KEY` |
+
 ## C. Effort / context mapping
 
 | ID | Scenario / error | Layer | Expected behavior | Status | How to run |
@@ -159,6 +174,12 @@ a row is covered on inference.
 | G10 | Commands without args / non-UI context | Isolated | Usage error / UI warning, no throw | ⚠️ | No-arg usage errors verified isolated; headless/non-UI path not exercised |
 | G11 | `session_shutdown` cleanup | — | No resources held (no timers/watchers) | ✅ | By construction: factory starts nothing; nothing to clean up |
 | G12 | `/llama-swap-setup` | Isolated | Popup → save writes `url` into `settings.json` (backup, other keys preserved) and re-registers; skip records dismissal | ✅ | Verified isolated: removed `url` → input dialog → saved stub URL, `.bak` created, other keys intact |
+| G13 | First-start welcome menu | Unit + Isolated | Fresh menu offers providers/coming-soon/skip; successful setup returns with green tick; failure/cancel returns without tick | ✅ | `test/welcome.test.ts`; real pi/tmux disposable fresh-agent flow |
+| G14 | Welcome skip/close and coming-soon | Isolated | Skip persists dismissal and preserves saved URLs; coming-soon returns to menu | ✅ | Verified with real pi/tmux disposable fresh-agent flow |
+| G15 | Local unload target filtering | Unit | Cloud/unknown models and provider/kind mismatches never match; duplicate IDs remain distinguishable | ✅ | `test/load.test.ts` (`localUnloadTargets`) |
+| G16 | llama-swap/Radiance unload HTTP routes | Unit | Exact encoded POST paths, bearer auth, no body, 202 success and reasoned failures | ✅ | `test/load.test.ts` (`unloadModel`) |
+| G17 | `/llama-swap-unload` and `/radiance-unload` | Live/UI | Current model when no ID; confirmation yes unloads, no/no-UI leaves it loaded | ⚠️ | Isolated llama-swap yes/no and POST verified; Radiance/live unload not verified |
+| G18 | `model_select` unload offer | Live/UI | Previous local model prompts; cloud/unknown providers and restores do not | ⚠️ | Isolated local prompt “No” and cloud-to-cloud no-prompt verified; Radiance event not verified |
 
 ## I. Persistent cache & setup
 

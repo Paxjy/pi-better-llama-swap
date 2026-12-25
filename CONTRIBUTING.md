@@ -67,7 +67,7 @@ installed pi version (never add them to `package.json`); see
 [`docs/development.md`](docs/development.md) for the details.
 
 To try the extension live, install it into pi with
-`pi install /path/to/pi-better-llama-swap` and run `pi --list-models`.
+`pi install /path/to/pi-local-llm-harbor` and run `pi --list-models`.
 
 ## Making changes
 

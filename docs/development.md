@@ -121,28 +121,36 @@ inference. Status as of the 0.1.0 verification (2026-12-21, pi 1.10.0):
    llama-swap's `config.yaml` is picked up on the next refresh with a
    notify (old → new), no load prompt and no reload. ⚠️ Diff logic
    unit-tested; not live-tested (requires editing llama-swap config).
-10. `/llama-swap-reprobe <id>` performs unload → load → re-discover →
+10. Radiance: `pi --list-models` (disposable `--agent-dir`, `RADIANCE_URL`)
+    lists the `radiance` provider with `max_model_len` context and 16.4K
+    max-out. A resident response with capabilities also enabled thinking
+    and images; a live cold response without capabilities used fallbacks
+    and showed thinking/images disabled. Discovery issued no load/unload
+    POSTs. ✅ Verified against live Radiance (8181 → 8000) and the
+    recorded resident fixture.
+
+11. `/llama-swap-reprobe <id>` performs unload → load → re-discover →
     unload and reports the new efforts; unknown IDs are reported, not
     loaded. ✅ Verified (cycle + unknown-ID path).
-11. Context sizes are set from the server; a bare model's real context
+12. Context sizes are set from the server; a bare model's real context
     is obtained via `/llama-swap-context <id>` (or the load prompt)
     after a consent-gated load → discover → unload.
     ✅ Verified (`Qwen4-35b-3a` → 1048576, then unloaded).
-12. The load prompt is two-step: load all / choose individually / skip,
+13. The load prompt is two-step: load all / choose individually / skip,
     then sequential vs parallel for 2+ (configured default first;
     dismissed dialogs keep skip/default with a notice). The status
     line tracks the batch. ⚠️ Unit-tested (`enrichBatch`, config
     clamp); `select` dialog behavior not live-verified.
-13. Parallel loads respect `maxParallelLoads` (default 1, clamp 1–4);
+14. Parallel loads respect `maxParallelLoads` (default 1, clamp 1–4);
     chunk boundaries preserve input order. ⚠️ Unit-tested only
     (concurrent loads evict each other live, so parallelism is
     opt-in by design).
-14. `/llama-swap-load` re-offers still-bare models on demand
+15. `/llama-swap-load` re-offers still-bare models on demand
     regardless of `promptLoad`; load failures notify reason-specifically
     (timeout/HTTP/connection) and failed cleanup unloads warn.
     ✅ Verified isolated (load-all, choose-individually, skip, parallel,
     slow-load timeout, all-enriched).
-15. Persistent last-good cache: after a successful discovery the
+16. Persistent last-good cache: after a successful discovery the
     sidecar cache file is written; stopping llama-swap and restarting
     pi still lists the cached models, with the warning naming the cache
     age. ✅ Verified isolated (stub killed → `--list-models` served
@@ -151,14 +159,14 @@ inference. Status as of the 0.1.0 verification (2026-12-21, pi 1.10.0):
     the same ID and does not persist fallback values over them
     (`cache.test.ts`, `register.test.ts`). ⚠️ Live server-down restart
     not yet re-verified on the real host.
-16. Metadata mismatch against the cache (same ID, changed efforts or
+17. Metadata mismatch against the cache (same ID, changed efforts or
     context) holds the cached catalog at `session_start` until the user
     approves the switch (confirm yes applies live; no keeps cached
     metadata); `/llama-swap-refresh` and enrichment loads count as
     approval. ✅ Verified isolated (hand-seeded stale cache → confirm →
     No kept cached, `/llama-swap-refresh` applied live); the automated
     lifecycle also verifies affirmative approval and live cache updates.
-17. Llama-swap restart case: same ID set, every previously-enriched
+18. Llama-swap restart case: same ID set, every previously-enriched
     model bare → one restart notice, no load prompt, and cached context/
     thinking retained. ✅ Verified isolated (`__set-all-bare` + pi restart
     against a cached enriched snapshot) for the notice/no-prompt behavior;
@@ -169,14 +177,14 @@ inference. Status as of the 0.1.0 verification (2026-12-21, pi 1.10.0):
     `pi --list-models`, preserved them in the cache, and made no chat
     POSTs; ✅ unit-tested in `register.test.ts`; ⚠️ live llama-swap
     restart not yet verified.
-18. New bare ID after a cached start prompts once ever: skipping
+19. New bare ID after a cached start prompts once ever: skipping
     records a persistent `askedIds` flag and later starts do not
     re-prompt; load failure does not set the flag. ✅ Unit-tested and
     verified by `npm run test:cache-lifecycle` (skip, restart, no re-prompt).
-19. Dropped IDs are pruned from the cache and from `/model` on the
+20. Dropped IDs are pruned from the cache and from `/model` on the
     next successful refresh. ✅ Unit-tested; ⚠️ isolated/live not yet
     verified.
-20. First-start setup popup: with no base URL configured anywhere,
+21. First-start setup popup: with no base URL configured anywhere,
     `session_start` asks for one; saving writes `url` into
     `settings.json`'s `"llama-swap"` section (timestamped backup,
     other keys preserved) and re-registers; skipping records a
@@ -185,6 +193,25 @@ inference. Status as of the 0.1.0 verification (2026-12-21, pi 1.10.0):
     `/login <provider>` keys are picked up read-only from `auth.json`
     (literal values only). ✅ Unit-tested; ⚠️ live `/login` pickup
     not yet verified.
+22. First-start welcome menu: a fresh disposable agent directory shows
+    the provider/skip menu; llama-swap setup returns with `✅ llama-swap —
+    done`, Radiance setup returns with both ticks, coming-soon returns to
+    the menu, and Skip persists dismissal while preserving both URLs.
+    ✅ Verified with real pi/tmux in a disposable agent directory; no
+    model load/unload commands were issued (Radiance reported loads=0,
+    unloads=0). Pure labels/choice parsing are unit-tested in
+    `test/welcome.test.ts`.
+23. Explicit local unloads and model-change offers: `/llama-swap-unload
+    [modelId]` and `/radiance-unload [modelId]` target only registered local
+    models, ask before POSTing, and report failures; `model_select` offers
+    to unload only the previous local model, never a cloud model or a
+    restored session. ✅ Target filtering and both HTTP routes are unit-tested
+    in `test/load.test.ts` (185 tests total). Isolated pi/tmux verified the
+    llama-swap command’s yes/no paths (including one stub unload POST), the
+    previous-local-model prompt, and no prompt for cloud-to-cloud changes.
+    ⚠️ Radiance/live unload behavior and no-UI handling are not yet verified;
+    no live unload POST was issued. Radiance was not running during the last
+    read-only route check.
 
 ## Publishing
 
@@ -198,7 +225,7 @@ already on npm), tags it (`vX.Y.Z`), creates a GitHub release with the
 tarball attached, and commits any bump back to `main`. Docs-only pushes to
 `main` are ignored. One-time setup: register the workflow as a trusted
 publisher on the package's npmjs.com settings page (Repository:
-`Paxjy/pi-better-llama-swap`, Workflow file: `publish.yml`) with
+`Paxjy/pi-local-llm-harbor`, Workflow file: `publish.yml`) with
 "allow npm publish" checked. `CHANGELOG.md` entries remain manual.
 
 - Bump `version` in `package.json` and add a `CHANGELOG.md` entry.

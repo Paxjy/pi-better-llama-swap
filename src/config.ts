@@ -17,11 +17,15 @@
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { InstanceConfig, ResolvedConfig } from "./types.ts";
+import type { InstanceConfig, InstanceKind, ResolvedConfig } from "./types.ts";
 
 export const DEFAULT_BASE_URL = "http://localhost:8080";
 export const DEFAULT_PROVIDER = "llama-swap";
 export const DEFAULT_API_KEY = "llama-server";
+export const DEFAULT_RADIANCE_BASE_URL = "http://localhost:8181";
+export const DEFAULT_RADIANCE_PROVIDER = "radiance";
+export const DEFAULT_RADIANCE_API_KEY = "radiance";
+export const DEFAULT_RADIANCE_MAX_TOKENS = 16_384;
 export const DEFAULT_CONTEXT_WINDOW = 128_000;
 export const DEFAULT_MAX_TOKENS = 32_768;
 export const DEFAULT_FETCH_TIMEOUT_MS = 10_000;
@@ -105,6 +109,7 @@ export function normalizeBaseUrl(value: unknown): string | null {
 
 function defaultInstance(): InstanceConfig {
   return {
+    kind: "llama-swap",
     baseUrl: DEFAULT_BASE_URL,
     provider: DEFAULT_PROVIDER,
     apiKey: DEFAULT_API_KEY,
@@ -122,11 +127,11 @@ function resolveAgentDir(
   return configured;
 }
 
-function readSettings(agentDir: string): RawRecord {
+function readSection(agentDir: string, sectionName: string): RawRecord {
   try {
     const parsed: unknown = JSON.parse(readFileSync(join(agentDir, "settings.json"), "utf8"));
     if (!isRecord(parsed)) return {};
-    const section = parsed["llama-swap"];
+    const section = parsed[sectionName];
     return isRecord(section) ? section : {};
   } catch {
     return {};
@@ -191,7 +196,8 @@ export function loadConfig(options: LoadConfigOptions = {}): ResolvedConfig {
   const env = options.env ?? process.env;
   const log = options.log ?? (() => {});
   const agentDir = resolveAgentDir(options.agentDir, env);
-  const settings = readSettings(agentDir);
+  const settings = readSection(agentDir, "llama-swap");
+  const radianceSettings = readSection(agentDir, "radiance");
   const hasInstances = Object.prototype.hasOwnProperty.call(settings, "instances");
 
   let instances: InstanceConfig[] = [];
@@ -277,6 +283,51 @@ export function loadConfig(options: LoadConfigOptions = {}): ResolvedConfig {
     );
     instances = [flat ?? defaultInstance()];
 
+    // Radiance is a separate flat section (env > file), not an overlay on
+    // the llama-swap instance. It is added only when explicitly configured;
+    // there is no implicit Radiance default instance.
+    let radianceUrl: string | undefined;
+    for (const [source, value] of [
+      ["RADIANCE_URL", env.RADIANCE_URL],
+      ["settings.json radiance.url", radianceSettings.url],
+    ] as const) {
+      if (typeof value !== "string" || value === "") continue;
+      const normalized = normalizeBaseUrl(value);
+      if (normalized) {
+        radianceUrl = normalized;
+        break;
+      }
+      log(`Ignoring an invalid ${source} (${value}); using the next configured value`);
+    }
+    if (radianceUrl) {
+      const radianceProvider =
+        typeof env.RADIANCE_PROVIDER === "string" && env.RADIANCE_PROVIDER.trim() !== ""
+          ? env.RADIANCE_PROVIDER.trim()
+          : typeof radianceSettings.provider === "string" && radianceSettings.provider.trim() !== ""
+            ? radianceSettings.provider.trim()
+            : DEFAULT_RADIANCE_PROVIDER;
+      const radianceMaxTokens =
+        positiveNumber(env.RADIANCE_MAX_TOKENS) ??
+        positiveNumber(radianceSettings.maxTokens) ??
+        DEFAULT_RADIANCE_MAX_TOKENS;
+      const radiance = normalizeInstance(
+        {
+          kind: "radiance",
+          url: radianceUrl,
+          provider: radianceProvider,
+          maxTokens: radianceMaxTokens,
+          apiKey:
+            env.RADIANCE_API_KEY || radianceSettings.apiKey || readAuthApiKey(agentDir, radianceProvider),
+        },
+        log,
+      );
+      if (radiance && instances.some((instance) => instance.provider === radiance.provider)) {
+        log(`Ignoring duplicate provider ID: ${radiance.provider}`);
+      } else if (radiance) {
+        instances.push(radiance);
+      }
+    }
+
     contextWindowFallback =
       positiveNumber(env.LLAMA_SWAP_CONTEXT_WINDOW) ??
       positiveNumber(settings.contextWindow) ??
@@ -324,7 +375,9 @@ export function loadConfig(options: LoadConfigOptions = {}): ResolvedConfig {
   const explicitlyConfigured = hasInstances
     ? instances.length > 0
     : (typeof env.LLAMA_SWAP_URL === "string" && env.LLAMA_SWAP_URL !== "") ||
-      (typeof settings.url === "string" && settings.url !== "");
+      (typeof settings.url === "string" && settings.url !== "") ||
+      (typeof env.RADIANCE_URL === "string" && env.RADIANCE_URL !== "") ||
+      (typeof radianceSettings.url === "string" && radianceSettings.url !== "");
 
   return {
     instances,
@@ -368,11 +421,30 @@ export function normalizeInstance(
     log("Ignoring a llama-swap instance with an invalid or /v1-suffixed base URL");
     return null;
   }
+  if (raw.kind !== undefined && raw.kind !== "radiance" && raw.kind !== "llama-swap") {
+    log(`Ignoring an instance with unknown kind: ${String(raw.kind)}`);
+    return null;
+  }
+  const kind: InstanceKind = raw.kind === "radiance" ? "radiance" : "llama-swap";
   const provider =
     typeof raw.provider === "string" && raw.provider.trim() !== ""
       ? raw.provider.trim()
-      : DEFAULT_PROVIDER;
+      : kind === "radiance"
+        ? DEFAULT_RADIANCE_PROVIDER
+        : DEFAULT_PROVIDER;
   const apiKey =
-    typeof raw.apiKey === "string" && raw.apiKey !== "" ? raw.apiKey : DEFAULT_API_KEY;
-  return { baseUrl, provider, apiKey };
+    typeof raw.apiKey === "string" && raw.apiKey !== ""
+      ? raw.apiKey
+      : kind === "radiance"
+        ? DEFAULT_RADIANCE_API_KEY
+        : DEFAULT_API_KEY;
+  const maxTokens =
+    positiveNumber(raw.maxTokens) ?? (kind === "radiance" ? DEFAULT_RADIANCE_MAX_TOKENS : undefined);
+  return {
+    kind,
+    baseUrl,
+    provider,
+    apiKey,
+    ...(maxTokens !== undefined ? { maxTokens } : {}),
+  };
 }

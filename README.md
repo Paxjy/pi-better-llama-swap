@@ -1,22 +1,28 @@
-# pi-better-llama-swap
+# pi-local-llm-harbor
 
-Pi harness extension that auto-discovers models from a llama-swap instance and
-registers them in `/model`, generating each model's `thinkingLevelMap` from the
-reasoning efforts the server reports — so `/thinking` only offers valid levels
-per model. It also picks up each model's real context size from the server and
-sets it in pi automatically.
+Pi harness extension that discovers LLM providers and registers their models in
+`/model`, generating each model's `thinkingLevelMap` from server-reported
+reasoning efforts. It supports llama-swap, Radiance, and other compatible
+providers, and picks up each model's real context size automatically.
+
+It also discovers **Radiance** instances (a separate `kind`, configured with a
+`"radiance"` settings section or `RADIANCE_URL`). Radiance discovery is
+read-only and never loads a model to fill missing metadata. When
+`RADIANCE_API_KEY` or `radiance.apiKey` is configured, the extension sends
+it as a bearer credential on discovery and chat requests; it is never logged.
+Reported capabilities are mapped; if a cold response omits them, fallbacks and
+`reasoning: false` are used.
 
 ## Install
-
-```bash
-pi install npm:pi-better-llama-swap
-```
 
 From a local clone (development):
 
 ```bash
-pi install /path/to/pi-better-llama-swap
+pi install /path/to/pi-local-llm-harbor
 ```
+
+npm publication is a separate release step; the package name is
+`pi-local-llm-harbor` once published.
 
 Requires Node ≥ 22.19 and pi 1.10.0 (the provider API this extension targets).
 The extension is plain TypeScript loaded by pi's jiti — no build step. It has
@@ -82,8 +88,8 @@ Key points:
   existing ID is bare, the last enriched entry for that ID is retained
   instead of replacing its context/thinking metadata with fallbacks; new
   bare IDs still use the configured fallbacks.
-- **Discovery never loads models.** The only POSTs are the consent-gated
-  enrichment load and the unload that follows it.
+- **Discovery never loads or unloads models.** POSTs are limited to explicit
+  consent-gated enrichment, reprobe, unload-command, and model-change flows.
 - **One provider per instance.** Re-registering replaces the provider with the
   same ID, so refreshes are idempotent. Hand-maintained `models.json`
   `modelOverrides` apply on top of whatever discovery returns.
@@ -127,11 +133,15 @@ Config file (`"llama-swap"` section in `~/.pi/agent/settings.json`, or the
 directory in `PI_CODING_AGENT_DIR`) plus environment variables; env vars take
 precedence over the file, which takes precedence over built-in defaults.
 The extension never writes your config files, except the first-start setup
-popup, which merges `url` into `settings.json` only after you save it in
-the dialog (with a timestamped backup). If no base URL is configured
-anywhere, the popup asks for one on first start; `/llama-swap-setup`
-re-runs it. The apiKey is never asked for: a key set with
-`/login <provider>` is picked up read-only from `auth.json`.
+flow, which merges `url` into `settings.json` only after you save it in
+the dialog (with a timestamped backup). If no provider is configured
+anywhere, the first session shows a welcome menu: choose llama-swap or
+Radiance, or skip/close. Successful setups return to the menu with a ✅
+tick; `/llama-swap-setup` and `/radiance-setup` re-run individual setups.
+The apiKey is never asked for: a key set with `/login <provider>` is
+picked up read-only from `auth.json`. If a completed setup still
+resolves the dummy default key, the extension reminds you to run
+`/login <provider>` (Radiance also mentions `RADIANCE_API_KEY`).
 
 Flat form (single instance):
 
@@ -188,8 +198,9 @@ without a trailing slash (trailing slashes are stripped).
 | Persist last-good catalog between pi starts | `persistCache` | `LLAMA_SWAP_PERSIST_CACHE=0` | `true` |
 
 `persistCache` keeps the last successful discovery in
-`{agentDir}/pi-better-llama-swap-cache.json`, so `/model` still shows the
-last known catalog when llama-swap is unreachable at startup, and the
+The legacy cache filename `{agentDir}/pi-better-llama-swap-cache.json` is
+retained for compatibility, so `/model` still shows the last known catalog
+when llama-swap is unreachable at startup, and the
 first refresh of a new session diffs against the previous session's
 metadata (changed metadata asks before switching; new bare models prompt
 once ever; dropped models are pruned). When a live entry is bare, the last
@@ -205,8 +216,11 @@ persistence, rather than being overwritten with fallback values.
 | `/llama-swap-reprobe <modelId>` | Forces *one* model to be re-probed when its cached metadata is stale. |
 | `/llama-swap-context <modelId>` | Shows (or discovers) one model's context. |
 | `/llama-swap-setup` | Re-runs the first-start base URL popup (writes `url` to `settings.json`). |
+| `/radiance-setup` | Probes a Radiance base URL and writes it to the `"radiance"` settings section. |
+| `/llama-swap-unload [modelId]` | Unload the current llama-swap model, or a named local model, after confirmation. |
+| `/radiance-unload [modelId]` | Unload the current Radiance model, or a named local model, after confirmation. |
 
-The extension registers five commands:
+The extension registers eight commands:
 
 - **`/llama-swap-refresh`** — Re-discover every configured instance with
   `GET /v1/models` and re-register the providers immediately, so `/model`
@@ -237,12 +251,27 @@ The extension registers five commands:
   re-discovers, and unloads it again (same keep-loaded rules as the load
   prompt) so the real size is set in pi. Unknown IDs are reported, not
   loaded.
-- **`/llama-swap-setup`** — Re-run the first-start setup popup. It asks
+- **`/llama-swap-setup`** — Re-run the llama-swap setup input. It asks
   for the llama-swap base URL and writes it into the `"llama-swap"`
   section of `settings.json` (timestamped backup, other keys preserved),
-  then re-registers providers. It also runs automatically on
-  `session_start` when no base URL is configured anywhere. The apiKey is
+  then re-registers providers. On a completely fresh install, the welcome
+  menu offers this setup automatically on `session_start`. The apiKey is
   never asked for — set it with `/login <provider>` instead.
+- **`/radiance-setup`** — Probe a Radiance base URL with `GET /v1/models`
+  and write it into the `"radiance"` settings section. The fresh-install
+  welcome menu also offers this setup; it never loads a model.
+- **`/llama-swap-unload [modelId]`** and **`/radiance-unload [modelId]`** —
+  Ask before unloading the current selected model (when no ID is supplied),
+  or a named model from the corresponding local provider. The command never
+  targets cloud models. Radiance uses its admin unload route; llama-swap uses
+  its model unload route. A failed or timed-out unload is reported rather than
+  silently ignored.
+
+When you change models, pi's `model_select` event makes the extension ask
+whether to unload the **previous** model only if it belongs to a configured
+llama-swap or Radiance provider. Changing from a cloud provider, restoring a
+session, or changing to the same model does not prompt. Saying no leaves the
+previous model loaded.
 
 ## Overriding one model
 

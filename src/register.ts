@@ -29,6 +29,7 @@ import {
 } from "./cache.ts";
 import { discoverModelsDetailed } from "./discover.ts";
 import { isEnrichedEntry, toPiModels, type PiModelConfig } from "./models.ts";
+import { discoverRadianceModelsDetailed, toRadiancePiModels } from "./radiance.ts";
 import { pruneAskedIds } from "./setup.ts";
 import type { InstanceConfig, LlamaSwapModelEntry, ResolvedConfig } from "./types.ts";
 
@@ -195,7 +196,7 @@ export async function registerProviders(
   config: ResolvedConfig,
 ): Promise<ProvidersHandle> {
   const debugLog = (message: string): void => {
-    if (config.verbose) console.error(`[pi-better-llama-swap] ${message}`);
+    if (config.verbose) console.error(`[pi-local-llm-harbor] ${message}`);
   };
   const states = new Map<string, InstanceState>();
 
@@ -265,7 +266,10 @@ export async function registerProviders(
       // true) refreshes live afterwards. On a fresh process with no in-memory
       // catalog, fall back to the persisted last-good snapshot.
       if (!context.allowNetwork) {
-        if (state.models.length === 0) tryRestoreCache(state);
+        // Radiance has no disk catalog cache: the in-memory last successful
+        // discovery is the only restore source. Missing capabilities use
+        // fallbacks without a load.
+        if (state.instance.kind === "llama-swap" && state.models.length === 0) tryRestoreCache(state);
         return state.models;
       }
       try {
@@ -295,6 +299,115 @@ export async function registerProviders(
   }
 
   async function performRefresh(
+    state: InstanceState,
+    signal: AbortSignal | undefined,
+    register: boolean,
+    options: RefreshOptions = {},
+  ): Promise<RefreshOutcome> {
+    // Radiance is a separate kind: no llama-swap bare queue, approval
+    // hold, restart detection, or disk-catalog merge. Missing capabilities
+    // use fallbacks; discovery never loads a model to fill them.
+    if (state.instance.kind === "radiance") {
+      return performRadianceRefresh(state, signal, register, options);
+    }
+    return performLlamaSwapRefresh(state, signal, register, options);
+  }
+
+  async function performRadianceRefresh(
+    state: InstanceState,
+    signal: AbortSignal | undefined,
+    register: boolean,
+    _options: RefreshOptions = {},
+  ): Promise<RefreshOutcome> {
+    const result = await discoverRadianceModelsDetailed({
+      baseUrl: state.instance.baseUrl,
+      apiKey: state.instance.apiKey,
+      signal,
+      timeoutMs: config.fetchTimeoutMs,
+      log: debugLog,
+    });
+    if (result.error !== null) {
+      state.lastError = result.error;
+      return {
+        instance: state.instance,
+        models: [],
+        newIds: [],
+        changes: [],
+        error: result.error,
+        aborted: result.aborted,
+        registered: false,
+        held: false,
+        mismatchPending: false,
+      };
+    }
+
+    const models = toRadiancePiModels(result.entries, {
+      contextWindowFallback: config.contextWindowFallback,
+      maxTokensFallback: state.instance.maxTokens ?? 16_384,
+      excludePattern: config.excludePattern,
+    });
+    const currentIds = new Set(models.map((model) => model.id));
+    const changes: EffortChange[] = [];
+    if (state.hasBaseline) {
+      for (const model of models) {
+        const oldSignature = state.previousSignatures.get(model.id);
+        if (!oldSignature) continue;
+        const newSignature = signature(model);
+        if (!signaturesEqual(oldSignature, newSignature)) {
+          changes.push({
+            id: model.id,
+            oldEfforts: oldSignature.efforts,
+            newEfforts: newSignature.efforts,
+            oldContextWindow: oldSignature.contextWindow,
+            newContextWindow: newSignature.contextWindow,
+          });
+        }
+      }
+    }
+    state.previousIds = currentIds;
+    state.previousSignatures = new Map(models.map((model) => [model.id, signature(model)]));
+    state.previousEnrichedIds = new Set(currentIds);
+    state.hasBaseline = true;
+    state.models = models;
+    state.lastError = null;
+    state.lastModelCount = models.length;
+    state.servedFromCache = false;
+    state.cacheAgeMs = 0;
+    if (changes.length > 0) state.pendingChanges.push(...changes);
+
+    if (register) {
+      try {
+        registerProvider(state, models);
+      } catch (error) {
+        const message = `Registration failed: ${errorMessage(error)}`;
+        state.lastError = message;
+        return {
+          instance: state.instance,
+          models,
+          newIds: [],
+          changes,
+          error: message,
+          aborted: false,
+          registered: false,
+          held: false,
+          mismatchPending: false,
+        };
+      }
+    }
+    return {
+      instance: state.instance,
+      models,
+      newIds: [],
+      changes,
+      error: null,
+      aborted: false,
+      registered: register,
+      held: false,
+      mismatchPending: false,
+    };
+  }
+
+  async function performLlamaSwapRefresh(
     state: InstanceState,
     signal: AbortSignal | undefined,
     register: boolean,

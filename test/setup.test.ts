@@ -8,6 +8,7 @@ import {
   markSetupDismissed,
   pruneAskedIds,
   recordAskedIds,
+  writeSettingsSectionUrl,
   writeSettingsUrl,
 } from "../src/setup.ts";
 
@@ -99,6 +100,18 @@ test("writeSettingsUrl takes a timestamped backup of an existing file", () => {
   assert.equal(backups, true);
   const files = readdirSync(dir);
   assert.ok(files.some((name) => name.startsWith("settings.json.") && name.endsWith(".bak")));
+});
+
+test("writeSettingsSectionUrl writes the radiance section without touching llama-swap", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-setup-"));
+  writeFileSync(
+    join(dir, "settings.json"),
+    JSON.stringify({ "llama-swap": { url: "http://swap:8080", provider: "llama-swap" } }),
+  );
+  assert.equal(writeSettingsSectionUrl(dir, "radiance", "http://radiance:8181").ok, true);
+  const parsed = JSON.parse(readFileSync(join(dir, "settings.json"), "utf8")) as Record<string, unknown>;
+  assert.deepEqual(parsed["llama-swap"], { url: "http://swap:8080", provider: "llama-swap" });
+  assert.deepEqual(parsed["radiance"], { url: "http://radiance:8181" });
 });
 
 test("writeSettingsUrl refuses malformed JSON and a non-object section", () => {

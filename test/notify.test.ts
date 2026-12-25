@@ -11,7 +11,13 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { formatAge, outcomeNotice, restartNotice, type DiscoveryOutcome } from "../src/notify.ts";
+import {
+  defaultApiKeyReminder,
+  formatAge,
+  outcomeNotice,
+  restartNotice,
+  type DiscoveryOutcome,
+} from "../src/notify.ts";
 
 const BASE: DiscoveryOutcome = {
   provider: "llama-swap",
@@ -20,6 +26,21 @@ const BASE: DiscoveryOutcome = {
   lastModelCount: 3,
   hasBaseline: true,
 };
+
+test("radiance first-load failure names Radiance and RADIANCE_URL", () => {
+  const notice = outcomeNotice({
+    provider: "radiance",
+    baseUrl: "http://localhost:8181",
+    kind: "radiance",
+    lastError: "Discovery failed: could not reach http://localhost:8181",
+    lastModelCount: 0,
+    hasBaseline: false,
+    servedFromCache: false,
+  });
+  assert.equal(notice?.type, "warning");
+  assert.match(notice?.message ?? "", /Radiance/);
+  assert.match(notice?.message ?? "", /RADIANCE_URL/);
+});
 
 test("first-load failure points at the config, not the raw fetch error", () => {
   const notice = outcomeNotice({
@@ -90,6 +111,24 @@ test("formatAge buckets minutes, hours, and days", () => {
   assert.equal(formatAge(90_000), "2 min");
   assert.equal(formatAge(5 * 3_600_000), "5 h");
   assert.equal(formatAge(2 * 86_400_000), "2 d");
+});
+
+test("defaultApiKeyReminder names the provider's /login command for both kinds", () => {
+  const swap = defaultApiKeyReminder("llama-swap", "llama-swap");
+  assert.equal(swap.type, "info");
+  assert.match(swap.message, /llama-swap: no API key configured/);
+  assert.match(swap.message, /\/login llama-swap/);
+  assert.match(swap.message, /local servers ignore it/);
+
+  const radiance = defaultApiKeyReminder("radiance", "radiance");
+  assert.equal(radiance.type, "info");
+  assert.match(radiance.message, /radiance: no API key configured/);
+  assert.match(radiance.message, /\/login radiance/);
+  assert.match(radiance.message, /RADIANCE_API_KEY/);
+  assert.match(radiance.message, /keyless discovery/);
+
+  // A renamed provider ID flows into the command verbatim.
+  assert.match(defaultApiKeyReminder("radiance-2", "radiance").message, /\/login radiance-2/);
 });
 
 test("restartNotice explains the lost detection cache and the remedies", () => {

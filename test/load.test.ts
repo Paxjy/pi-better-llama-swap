@@ -12,7 +12,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { loadModel, unloadModel } from "../src/load.ts";
+import { loadModel, localUnloadTargets, unloadModel } from "../src/load.ts";
 
 interface CapturedCall {
   url: string;
@@ -102,6 +102,39 @@ test("unloadModel POSTs to /api/models/unload/{modelId}", async () => {
   assert.equal(calls[0].url, "http://localhost:8080/api/models/unload/some%2Fmodel%20id");
   assert.equal(calls[0].init.method, "POST");
   assert.equal((calls[0].init.headers as Record<string, string>).Authorization, "Bearer k");
+});
+
+test("localUnloadTargets includes only registered local models and honors filters", () => {
+  const providers = [
+    { provider: "llama-swap", kind: "llama-swap" as const, modelIds: ["local-a"] },
+    { provider: "radiance", kind: "radiance" as const, modelIds: ["local-a", "local-b"] },
+  ];
+  assert.deepEqual(localUnloadTargets("local-a", providers), [
+    { provider: "llama-swap", kind: "llama-swap", modelId: "local-a" },
+    { provider: "radiance", kind: "radiance", modelId: "local-a" },
+  ]);
+  assert.deepEqual(localUnloadTargets("local-a", providers, "radiance"), [
+    { provider: "radiance", kind: "radiance", modelId: "local-a" },
+  ]);
+  assert.deepEqual(localUnloadTargets("local-a", providers, "cloud", "radiance"), []);
+  assert.deepEqual(localUnloadTargets("cloud-model", providers), []);
+});
+
+test("unloadModel uses Radiance's admin route and preserves auth/no-body behavior", async () => {
+  const { calls, fetchImpl } = recordingFetch(() => new Response(null, { status: 202 }));
+  const result = await unloadModel({
+    baseUrl: "http://localhost:8181/",
+    apiKey: "radiance-secret",
+    modelId: "Muse/Glimmer 1",
+    kind: "radiance",
+    fetchImpl,
+  });
+  assert.deepEqual(result, { ok: true });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, "http://localhost:8181/admin/models/Muse%2FGlimmer%201/unload");
+  assert.equal(calls[0].init.method, "POST");
+  assert.equal(calls[0].init.body, undefined);
+  assert.equal((calls[0].init.headers as Record<string, string>).Authorization, "Bearer radiance-secret");
 });
 
 test("loadModel enforces the timeout and reports it distinctly", async () => {

@@ -1,11 +1,14 @@
 {
-  "name": "pi-better-llama-swap",
-  "version": "0.1.4",
-  "description": "Pi extension that auto-discovers llama-swap models and generates per-model thinkingLevelMap from server-reported reasoning efforts.",
+  "name": "pi-local-llm-harbor",
+  "version": "0.1.5",
+  "description": "Pi extension that discovers LLM providers and registers their models with per-model context and reasoning metadata.",
   "keywords": [
     "pi",
+    "llm",
+    "local-models",
+    "provider-discovery",
     "llama-swap",
-    "llama.cpp",
+    "radiance",
     "openai",
     "models",
     "reasoning",
@@ -16,10 +19,10 @@
   "author": "Paxjy",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Paxjy/pi-better-llama-swap.git"
+    "url": "git+https://github.com/Paxjy/pi-local-llm-harbor.git"
   },
-  "homepage": "https://github.com/Paxjy/pi-better-llama-swap#readme",
-  "bugs": "https://github.com/Paxjy/pi-better-llama-swap/issues",
+  "homepage": "https://github.com/Paxjy/pi-local-llm-harbor#readme",
+  "bugs": "https://github.com/Paxjy/pi-local-llm-harbor/issues",
   "engines": {
     "node": ">=22.19"
   },

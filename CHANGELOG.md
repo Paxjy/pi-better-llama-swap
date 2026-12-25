@@ -2,7 +2,35 @@
 
 All notable changes to this project are documented in this file.
 
-## [Unreleased]
+## [0.1.5] - 2026-12-25
+
+- Release the local `pi-local-llm-harbor` rename and update the publishing
+  workflow/metadata for the new package and repository names.
+- Add confirmed `/llama-swap-unload` and `/radiance-unload` commands and
+  previous-local-model unload offers on pi's `model_select` event; cloud
+  providers and session restores do not prompt.
+- Add setup reminders to configure API keys with `/login <provider>` or the
+  provider's environment variable.
+
+- Renamed the local extension/package to `pi-local-llm-harbor` to reflect
+  support for multiple LLM providers. Provider IDs, settings keys, and the
+  legacy cache/state filenames remain unchanged for compatibility. The
+  GitHub repository and npm publication are separate release steps.
+
+- Radiance discovery as a separate `kind`: a `"radiance"` settings
+  section (or `RADIANCE_URL` / `kind: "radiance"` instance entries)
+  registers a `radiance` provider from `GET /v1/models`, mapping
+  `max_model_len`, `capabilities.reasoning_efforts` (incl. `none` →
+  `off`), and image input. Radiance never uses llama-swap enrichment,
+  load consent, approval hold, or sidecar cache; missing cold
+  capabilities use fallbacks without loading the model. `maxTokens`
+  defaults to 16384. `/radiance-setup` probes and persists a base URL.
+
+- First-start welcome menu: with no provider explicitly configured,
+  `session_start` offers llama-swap, Radiance, coming-soon, and
+  skip/close choices. Successful setups return to the menu with a green
+  ✅ tick; cancellation/failure returns without one. Skip/close persists
+  dismissal, and no model load or unload is part of the menu.
 
 - Persistent last-good cache (on by default; `persistCache` /
   `LLAMA_SWAP_PERSIST_CACHE`). Each successful discovery snapshots the
@@ -15,12 +43,11 @@ All notable changes to this project are documented in this file.
   bare again) gets one notice instead of a load prompt, new bare
   models prompt once ever (skips are remembered), and dropped IDs
   are pruned from the cache.
-- First-start setup popup: with no base URL configured anywhere,
-  `session_start` asks for one and writes it into `settings.json`
-  (timestamped backup, atomic rename). `/llama-swap-setup` re-runs
-  it. The apiKey is never asked for — keys set with
-  `/login <provider>` are now read read-only from `auth.json` as a
-  fallback (literal values only).
+- First-start setup inputs write URLs into `settings.json` with a
+  timestamped backup and atomic rename. `/llama-swap-setup` and
+  `/radiance-setup` re-run individual setups. The apiKey is never asked
+  for — keys set with `/login <provider>` are read read-only from
+  `auth.json` as a fallback (literal values only).
 - Bare models are queued for the `session_start` load offer on every
   successful refresh, not just when their ID is new — after a
   llama-swap restart the IDs are unchanged but the metadata cache

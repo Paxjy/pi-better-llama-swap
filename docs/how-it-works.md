@@ -1,8 +1,9 @@
 # How it works
 
-pi-better-llama-swap turns llama-swap's live `/v1/models` listing into pi
+pi-local-llm-harbor turns LLM providers' live `/v1/models` listings into pi
 provider models, with per-model reasoning efforts and context sizes taken
-from the server itself. This page explains the mechanics; for setup see
+from the server itself. Llama-swap and Radiance use separate parsers. This
+page explains the mechanics; for setup see
 [configuration.md](configuration.md), for development see
 [development.md](development.md).
 
@@ -21,8 +22,12 @@ pi refreshes models (or /model, or /llama-swap-refresh)
        └─ each entry → contextWindow + reasoning + thinkingLevelMap
 
 session_start
-  ├─ setup popup, only if no base URL is configured anywhere yet
-  │     (input → guarded write to settings.json → re-register)
+  ├─ first-start welcome menu, only if no provider is explicitly
+  │     configured and setup has not been dismissed
+  │     ├─ choose llama-swap, Radiance, coming soon, or skip/close
+  │     ├─ successful setup → probe/write → re-register → return to menu
+  │     ├─ completed providers show a green ✅ tick
+  │     └─ skip/close records dismissal; no model load or unload
   └─ re-discover; diff IDs / effort signatures against the persisted
        snapshot (or the previous refresh when the cache is disabled)
        ├─ metadata mismatch → approval hold (confirm before applying live)
@@ -46,15 +51,46 @@ session_start
   `persistCache: false` / `LLAMA_SWAP_PERSIST_CACHE=0` to opt out of the
   disk cache; last-good metadata is still retained in memory during the
   process. See [Persistent last-good cache](#persistent-last-good-cache).
-- **Discovery never loads models.** llama-swap loads models lazily on chat
-  requests, so a discovery POST would defeat lazy loading. The only POSTs
-  are the consent-gated enrichment load and the unload that follows it.
+- **Discovery never loads or unloads models.** llama-swap loads models lazily
+  on chat requests, so a discovery POST would defeat lazy loading. POSTs are
+  limited to explicit consent-gated enrichment/reprobe flows and the explicit
+  local unload commands or model-change confirmation.
 - **One provider per instance.** Re-registering replaces the provider with
   the same ID, so refreshes are idempotent. Hand-maintained `models.json`
   `modelOverrides` apply on top of whatever discovery returns.
 - **A down server never breaks pi.** Discovery failures return the last
   good catalog (from memory, or from the sidecar cache on a fresh process)
   and notify (throttled); pi starts normally even with an empty provider.
+
+## Radiance instances
+
+An instance with `kind: "radiance"` uses a separate, read-only discovery
+path (`src/radiance.ts`) instead of the llama-swap parsers. Radiance never
+uses llama-swap's bare-entry state, enrichment, load consent, approval
+hold, or disk-catalog cache. Reported capabilities are mapped; if a cold
+response omits them, context/max-token fallbacks and `reasoning: false`
+are used without loading the model:
+
+- `GET {baseUrl}/v1/models` sends the configured API key as a bearer credential
+  when present; the key is never logged. It maps `max_model_len` to `contextWindow`,
+  `capabilities.reasoning_efforts` to `thinkingLevelMap` (identity only;
+  `none` maps to pi's `off`, other unreported levels stay hidden), and
+  `capabilities.image` to the `image` input modality. Video/audio
+  capabilities are not representable in pi's input types and are ignored.
+- `maxTokens` falls back to `16384` (the instance's `maxTokens`, or
+  `RADIANCE_MAX_TOKENS` / the `radiance` section's `maxTokens`); the
+  global llama-swap fallback does not apply.
+- Live metadata always applies immediately. A failed refresh serves the
+  last good in-memory catalog and notifies; nothing is written to the
+  sidecar cache.
+- `/radiance-setup` prompts for a base URL, probes `GET /v1/models`, and
+  writes it to the `"radiance"` section of `settings.json`.
+
+The first chat request to a cold Radiance model loads it (`preload:
+false`); the extension does not load Radiance models for enrichment. Explicit
+`/radiance-unload` and model-change confirmation can unload one through
+`POST {root}/admin/models/{modelId}/unload` (200 or 202), after asking the
+user; discovery itself never does so.
 
 ## The two-phase refresh
 
@@ -71,6 +107,9 @@ catalog in place on failure). The extension never calls
 `context.publish` — persistence is the sidecar cache, not pi's store.
 
 ## Persistent last-good cache
+
+The legacy cache/state filenames are retained after the package rename so
+existing snapshots and setup state remain compatible.
 
 With `persistCache` enabled (the default), every successful discovery
 writes a snapshot of the last-good raw catalog plus a timestamp to
@@ -98,7 +137,7 @@ The snapshot does three jobs:
    and handled (see the four cases in
    [Refresh scenarios](#refresh-scenarios)).
 3. **Remember what was already asked.** A separate state file
-   (`{agentDir}/pi-better-llama-swap-state.json`) holds the setup-popup
+   (`{agentDir}/pi-better-llama-swap-state.json`) holds the setup/welcome
    dismissal flag and the `askedIds` set: model IDs whose load offer
    the user already skipped. Skipping is recorded once, ever; load
    failures are not — a failed load re-prompts next start.
@@ -511,18 +550,34 @@ used, so an on-demand offer does not suppress a later session-start
 prompt. If no bare models remain, it just notifies that everything is
 already discovered.
 
-**6.5 `/llama-swap-setup`.** Re-runs the first-start setup popup on
-demand. The popup appears automatically at `session_start` only when
-no base URL is configured anywhere (no `LLAMA_SWAP_URL`, no
-`settings.url`, no `instances` — the localhost default does not count)
-and the user has not dismissed it. One input asks for the base URL;
-on save it is written into the `"llama-swap"` section of
-`settings.json` (timestamped backup, atomic rename, other keys
-preserved) and providers are re-registered from a fresh config. The
-apiKey is never asked for: if none is resolvable, the popup hints at
-`/login llama-swap`, which stores the key in pi's `auth.json`; the
-extension reads that file read-only as a fallback. Skipping records a
-dismissal so the popup does not reappear at later starts.
+**6.5 `/llama-swap-setup` and `/radiance-setup`.** Re-run an individual
+provider setup on demand. On a completely fresh install, `session_start`
+instead shows the welcome menu when no provider is explicitly configured
+(no `LLAMA_SWAP_URL`, `settings.url`, `RADIANCE_URL`, `radiance.url`, or
+`instances` — the localhost default does not count) and setup has not
+been dismissed. Each setup input writes its URL with a timestamped
+backup and atomic rename, then re-registers providers and returns to the
+menu. Completed providers show a green ✅ tick; skip/close records a
+dismissal. The apiKey is never asked for: `/login <provider>` stores the
+key in pi's `auth.json`, which the extension reads read-only as a
+fallback. When a completed setup still resolves the dummy default key,
+it reminds you to run `/login <provider>` (llama-swap's note adds that
+local servers ignore it; Radiance's adds that authenticated servers
+reject keyless discovery). Neither setup nor the menu loads or unloads
+a model.
+
+**6.6 `/llama-swap-unload [modelId]` and `/radiance-unload [modelId]`.**
+With no ID, target `ctx.model`; with an ID, target only that model in the
+corresponding local provider. Unknown, cloud, or ambiguous targets are
+rejected without a POST. Confirmation is required, and no-UI/dismissed
+prompts leave the model loaded. Success and reason-specific failures are
+notified. Radiance accepts 200 or 202 (202 means stopping is still in progress).
+
+**6.7 Model changes.** Pi's `model_select` event supplies the new and previous
+models. If the previous model resolves to a registered llama-swap or Radiance
+model, the extension asks whether to unload it after the switch. Cloud and
+unknown providers, session restores, and same-model selections do not prompt.
+The unload still requires a separate yes; discovery never unloads anything.
 
 ## Module map
 
@@ -531,10 +586,12 @@ dismissal so the popup does not reappear at later starts.
 | `src/types.ts` | Shared types only: raw `/v1/models` shape, resolved config |
 | `src/config.ts` | Config file + env loading, validation, precedence |
 | `src/discover.ts` | `GET /v1/models`: fetch, timeout, defensive parsing |
-| `src/load.ts` | Consent-gated load (minimal chat request) and unload |
+| `src/radiance.ts` | Separate Radiance `GET /v1/models` parser and pi mapping (pi-free) |
+| `src/welcome.ts` | Pure first-start welcome menu labels and choice parsing |
+| `src/load.ts` | Consent-gated load, provider-specific unload routes, and local-target filtering |
 | `src/enrich.ts` | Load/unload sequencing: keep-loaded decision, unload-in-finally (pi-free, injected deps) |
 | `src/efforts.ts` | Effort extraction + `thinkingLevelMap` construction (pure) |
 | `src/models.ts` | llama-swap entry → pi model mapping (pure) |
 | `src/cache.ts` | Persistent last-good catalog sidecar, bare-entry metadata merge (pi-free, atomic writes) |
 | `src/register.ts` | pi-facing: config → `pi.registerProvider` calls |
-| `extensions/index.ts` | Extension entry: factory, commands, `session_start` |
+| `extensions/index.ts` | Extension entry: factory, commands, `session_start`, `model_select` |

@@ -19,7 +19,7 @@ import { dirname, join } from "node:path";
 import { DEFAULT_EXCLUDE_PATTERN, loadConfig, normalizeInstance } from "../src/config.ts";
 
 function tempAgentDir(settings?: unknown): string {
-  const dir = mkdtempSync(join(tmpdir(), "pi-better-llama-swap-config-"));
+  const dir = mkdtempSync(join(tmpdir(), "pi-local-llm-harbor-config-"));
   if (settings !== undefined) {
     writeFileSync(join(dir, "settings.json"), typeof settings === "string" ? settings : JSON.stringify(settings));
   }
@@ -91,6 +91,21 @@ test("loadConfig prefers env vars over the settings file", () => {
   assert.equal(config.loadTimeoutMs, 424242);
   assert.equal(config.verbose, true);
   assert.equal(config.promptLoad, false);
+});
+
+test("normalizeInstance applies Radiance defaults for kind=radiance", () => {
+  const instance = normalizeInstance({ kind: "radiance", url: "http://localhost:8181/" });
+  assert.deepEqual(instance, {
+    kind: "radiance",
+    baseUrl: "http://localhost:8181",
+    provider: "radiance",
+    apiKey: "radiance",
+    maxTokens: 16384,
+  });
+});
+
+test("normalizeInstance rejects an unknown kind", () => {
+  assert.equal(normalizeInstance({ kind: "vllm", url: "http://localhost:9000" }), null);
 });
 
 test("normalizeInstance strips trailing slash and rejects /v1 suffix", () => {
@@ -217,6 +232,50 @@ test("loadConfig rejects duplicate provider IDs without sinking others", () => {
     config.instances.map((instance) => instance.provider),
     ["dup", "d"],
   );
+});
+
+test("loadConfig adds a Radiance instance from the radiance settings section", () => {
+  const config = loadConfig({
+    env: {},
+    agentDir: tempAgentDir({
+      "llama-swap": { url: "http://swap:8080" },
+      radiance: { url: "http://radiance:8181" },
+    }),
+  });
+  assert.deepEqual(
+    config.instances.map((instance) => [instance.kind, instance.baseUrl, instance.provider, instance.maxTokens]),
+    [
+      ["llama-swap", "http://swap:8080", "llama-swap", undefined],
+      ["radiance", "http://radiance:8181", "radiance", 16384],
+    ],
+  );
+  assert.equal(config.explicitlyConfigured, true);
+});
+
+test("RADIANCE_URL env overrides the radiance settings section", () => {
+  const config = loadConfig({
+    env: { RADIANCE_URL: "http://env-radiance:8181", RADIANCE_MAX_TOKENS: "4096" },
+    agentDir: tempAgentDir({ radiance: { url: "http://file-radiance:8181" } }),
+  });
+  const radiance = config.instances.find((instance) => instance.kind === "radiance");
+  assert.equal(radiance?.baseUrl, "http://env-radiance:8181");
+  assert.equal(radiance?.maxTokens, 4096);
+});
+
+test("instances entries may declare kind=radiance", () => {
+  const config = loadConfig({
+    env: {},
+    agentDir: tempAgentDir({
+      "llama-swap": {
+        instances: [
+          { url: "http://swap:8080", provider: "llama-swap" },
+          { kind: "radiance", url: "http://radiance:8181", provider: "radiance", maxTokens: 8192 },
+        ],
+      },
+    }),
+  });
+  assert.equal(config.instances[1].kind, "radiance");
+  assert.equal(config.instances[1].maxTokens, 8192);
 });
 
 test("loadConfig honors PI_CODING_AGENT_DIR", () => {

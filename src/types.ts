@@ -1,5 +1,5 @@
 /**
- * Shared types for pi-better-llama-swap.
+ * Shared types for pi-local-llm-harbor.
  *
  * This module is pure type definitions only — no runtime code, no pi imports.
  * It is the single place that describes:
@@ -63,14 +63,24 @@ export interface LlamaSwapModelEntry {
   status?: { value?: string };
 }
 
-/** One llama-swap instance to discover from. */
+/** Discovery kind for an instance: llama-swap uses its enrichment/cache
+ * flows; Radiance uses a separate, read-only discovery path and never
+ * triggers a model load to fill missing metadata. */
+export type InstanceKind = "llama-swap" | "radiance";
+
+/** One discovery instance (llama-swap or Radiance) to register from. */
 export interface InstanceConfig {
+  /** Discovery kind; defaults to `llama-swap` when omitted in raw config. */
+  kind: InstanceKind;
   /** Base URL without `/v1`, e.g. `http://localhost:8080`. No trailing slash. */
   baseUrl: string;
   /** pi provider ID this instance registers under. Unique across instances. */
   provider: string;
   /** Dummy or real API key for chat requests. Never logged. */
   apiKey: string;
+  /** Per-instance max-output fallback. Radiance defaults to 16384;
+   * llama-swap instances use the global `maxTokensFallback` unless set. */
+  maxTokens?: number;
 }
 
 /** Fully resolved configuration: env vars > config file > defaults. */
@@ -104,11 +114,11 @@ export interface ResolvedConfig {
   cacheFile: string;
   /** Path of the extension-owned setup/asked-ids state file. */
   stateFile: string;
-  /** True when the baseUrl came from an explicit source (env, settings,
+  /** True when a provider URL came from an explicit source (env, settings,
    * or an instances list) rather than the built-in localhost default.
-   * Drives the first-start setup popup. */
+   * Drives whether the first-start welcome menu is shown. */
   explicitlyConfigured: boolean;
   /** True when a structured `instances` list was present in settings.json.
-   * The setup popup never applies to instances configs. */
+   * The first-start setup flow never applies to instances configs. */
   hasInstances: boolean;
 }

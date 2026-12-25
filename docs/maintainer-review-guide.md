@@ -100,6 +100,10 @@ pi loads package.json
   variables, URLs, regexes, numeric values, and timeouts.
 - [src/discover.ts](../src/discover.ts): live `GET /v1/models` discovery,
   aborts/timeouts, and defensive entry parsing.
+- [src/radiance.ts](../src/radiance.ts): separate read-only Radiance discovery,
+  defensive parsing, and pi model mapping.
+- [src/welcome.ts](../src/welcome.ts): pure first-start welcome menu labels
+  and choice parsing.
 - [src/efforts.ts](../src/efforts.ts): extracts efforts from the four supported
   server shapes and builds the identity-based thinking-level map.
 - [src/models.ts](../src/models.ts): converts server entries to pi models,
@@ -133,6 +137,8 @@ pi loads package.json
 - [test/register.test.ts](../test/register.test.ts): provider setup, offline
   catalog retention, new IDs, effort changes, refresh failures, and unknown
   providers.
+- [test/welcome.test.ts](../test/welcome.test.ts): welcome menu labels, green
+  ticks, and provider/skip/coming-soon/close choice parsing.
 - [test/fixtures/README.md](../test/fixtures/README.md): fixture capture and
   recapture rules; fixtures must not be hand-edited to make tests pass.
 - [test/fixtures/models-live.json](../test/fixtures/models-live.json): recorded

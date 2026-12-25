@@ -8,6 +8,8 @@
 export interface DiscoveryOutcome {
   provider: string;
   baseUrl: string;
+  /** Discovery kind; defaults to llama-swap for existing callers/tests. */
+  kind?: "llama-swap" | "radiance";
   /** Last discovery error, or null on success. */
   lastError: string | null;
   /** Model count from the last successful discovery. */
@@ -41,6 +43,9 @@ export function formatAge(ageMs: number): string {
 
 export function outcomeNotice(outcome: DiscoveryOutcome): OutcomeNotice | null {
   const { provider, baseUrl } = outcome;
+  const kind = outcome.kind ?? "llama-swap";
+  const label = kind === "radiance" ? "Radiance" : "llama-swap";
+  const envHint = kind === "radiance" ? "RADIANCE_URL" : "LLAMA_SWAP_URL";
   if (outcome.lastError) {
     // Serving a restored snapshot: say so, with its age, instead of
     // implying /model is empty or that this is a first load.
@@ -48,8 +53,8 @@ export function outcomeNotice(outcome: DiscoveryOutcome): OutcomeNotice | null {
       return {
         message:
           `${provider}: could not reach ${baseUrl} — showing last known catalog ` +
-          `from ${formatAge(outcome.cacheAgeMs ?? 0)} ago; check the llama-swap URL ` +
-          `(LLAMA_SWAP_URL or settings.json) and that llama-swap is running.`,
+          `from ${formatAge(outcome.cacheAgeMs ?? 0)} ago; check the ${label} URL ` +
+          `(${envHint} or settings.json) and that ${label} is running.`,
         type: "warning",
       };
     }
@@ -57,18 +62,44 @@ export function outcomeNotice(outcome: DiscoveryOutcome): OutcomeNotice | null {
       !outcome.hasBaseline && !/abort/i.test(outcome.lastError);
     return {
       message: firstLoadFailure
-        ? `${provider}: could not reach ${baseUrl} on first load — check the llama-swap URL (LLAMA_SWAP_URL or settings.json) and that llama-swap is running.`
+        ? `${provider}: could not reach ${baseUrl} on first load — check the ${label} URL (${envHint} or settings.json) and that ${label} is running.`
         : `${provider}: ${outcome.lastError}`,
       type: "warning",
     };
   }
   if (outcome.lastModelCount === 0) {
     return {
-      message: `${provider}: no models discovered at ${baseUrl} — check llama-swap has models configured.`,
+      message: `${provider}: no models discovered at ${baseUrl} — check ${label} has models configured.`,
       type: "warning",
     };
   }
   return null;
+}
+
+/**
+ * Reminder shown after a successful setup when the resolved apiKey is
+ * still the built-in dummy default. Setup never asks for a key; pi's
+ * `/login <provider>` stores one in `auth.json`, which `loadConfig`
+ * picks up read-only. Callers only invoke this for the dummy default.
+ */
+export function defaultApiKeyReminder(
+  provider: string,
+  kind: "llama-swap" | "radiance",
+): { message: string; type: "info" } {
+  if (kind === "radiance") {
+    return {
+      message:
+        `${provider}: no API key configured — run /login ${provider} to set one ` +
+        `(or set RADIANCE_API_KEY); authenticated Radiance servers reject keyless discovery.`,
+      type: "info",
+    };
+  }
+  return {
+    message:
+      `${provider}: no API key configured — run /login ${provider} to set one ` +
+      `(local servers ignore it)`,
+    type: "info",
+  };
 }
 
 /** Notice for the likely-restart case: every previously-enriched model

@@ -1,5 +1,5 @@
 /**
- * pi-better-llama-swap — extension entry point.
+ * pi-local-llm-harbor — extension entry point.
  *
  * Thin wiring only: load config, register providers, register commands.
  * All logic lives in `src/` so it can be unit-tested without pi.
@@ -14,20 +14,41 @@
 
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { dirname } from "node:path";
-import { DEFAULT_API_KEY, loadConfig, normalizeBaseUrl } from "../src/config.ts";
+import {
+  DEFAULT_API_KEY,
+  DEFAULT_RADIANCE_API_KEY,
+  loadConfig,
+  normalizeBaseUrl,
+} from "../src/config.ts";
 import { discoverModelsDetailed } from "../src/discover.ts";
+import { discoverRadianceModelsDetailed } from "../src/radiance.ts";
 import { enrichBatch, enrichModel, reprobeModel, type EnrichDeps } from "../src/enrich.ts";
-import { loadModel, unloadModel, type LoadFailureReason } from "../src/load.ts";
+import {
+  loadModel,
+  unloadModel,
+  localUnloadTargets,
+  type LoadFailureReason,
+  type LoadResult,
+  type LocalProviderModels,
+  type LocalUnloadTarget,
+} from "../src/load.ts";
 import { isEnrichedEntry } from "../src/models.ts";
-import { outcomeNotice, restartNotice } from "../src/notify.ts";
+import { defaultApiKeyReminder, outcomeNotice, restartNotice } from "../src/notify.ts";
 import {
   loadSetupState,
   markSetupDismissed,
   recordAskedIds,
+  writeSettingsSectionUrl,
   writeSettingsUrl,
 } from "../src/setup.ts";
 import { registerProviders, type EffortChange, type InstanceState, type ProvidersHandle } from "../src/register.ts";
 import type { ResolvedConfig } from "../src/types.ts";
+import {
+  WELCOME_TITLE,
+  parseWelcomeChoice,
+  welcomeMenuOptions,
+  type WelcomeProvider,
+} from "../src/welcome.ts";
 
 const NOTIFICATION_THROTTLE_MS = 60_000;
 const UNLOAD_TIMEOUT_MS = 30_000;
@@ -58,13 +79,13 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     // reach the user — loadConfig's log defaults to a no-op. Not gated on
     // verbose: a config mistake is a user-visible problem, not debug noise.
     config = loadConfig({
-      log: (message) => console.error(`[pi-better-llama-swap] ${message}`),
+      log: (message) => console.error(`[pi-local-llm-harbor] ${message}`),
     });
   } catch {
     // loadConfig is designed to fall back to defaults; if it ever throws,
     // still register the commands so the user gets a visible error.
     config = {
-      instances: [{ baseUrl: "http://localhost:8080", provider: "llama-swap", apiKey: "llama-server" }],
+      instances: [{ kind: "llama-swap", baseUrl: "http://localhost:8080", provider: "llama-swap", apiKey: "llama-server" }],
       contextWindowFallback: 128_000,
       maxTokensFallback: 32_768,
       excludePattern: "",
@@ -82,7 +103,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
   }
 
   const debugLog = (message: string): void => {
-    if (config.verbose) console.error(`[pi-better-llama-swap] ${message}`);
+    if (config.verbose) console.error(`[pi-local-llm-harbor] ${message}`);
   };
 
   let handle: ProvidersHandle | null = null;
@@ -110,6 +131,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     const notice = outcomeNotice({
       provider: state.instance.provider,
       baseUrl: state.instance.baseUrl,
+      kind: state.instance.kind,
       lastError: state.lastError,
       lastModelCount: state.lastModelCount,
       hasBaseline: state.hasBaseline,
@@ -225,6 +247,135 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 
   /** Provider IDs with an enrichment batch currently running. */
   const batchesInFlight = new Set<string>();
+  /** Local provider/model keys with an explicit unload currently running. */
+  const unloadsInFlight = new Set<string>();
+
+  function localProviderModels(): LocalProviderModels[] {
+    if (!handle) return [];
+    return [...handle.states.values()].map((state) => ({
+      provider: state.instance.provider,
+      kind: state.instance.kind,
+      modelIds: state.models.map((model) => model.id),
+    }));
+  }
+
+  function unloadTargetFromCommand(
+    ctx: ExtensionCommandContext,
+    args: string,
+    kind: LocalUnloadTarget["kind"],
+  ): LocalUnloadTarget | null {
+    if (!handle) {
+      ctx.ui.notify("local providers: extension failed to initialize", "error");
+      return null;
+    }
+    let modelId = args.trim();
+    let provider: string | undefined;
+    if (!modelId) {
+      if (!ctx.model) {
+        ctx.ui.notify(`/${kind}-unload: no current model selected`, "warning");
+        return null;
+      }
+      modelId = ctx.model.id;
+      provider = ctx.model.provider;
+    }
+    const targets = localUnloadTargets(modelId, localProviderModels(), provider, kind);
+    if (targets.length === 0) {
+      ctx.ui.notify(
+        `/${kind}-unload: ${modelId} is not a registered local ${kind} model; no unload performed`,
+        "warning",
+      );
+      return null;
+    }
+    if (targets.length > 1) {
+      ctx.ui.notify(
+        `/${kind}-unload: ${modelId} is ambiguous across local providers; no unload performed`,
+        "warning",
+      );
+      return null;
+    }
+    return targets[0] ?? null;
+  }
+
+  function unloadFailureMessage(target: LocalUnloadTarget, result: LoadResult): string {
+    if (result.ok) return "";
+    const detail = result.reason === "timeout"
+      ? "timed out"
+      : result.reason === "aborted"
+        ? "aborted"
+        : result.reason === "http"
+          ? `HTTP ${result.status ?? "error"}`
+          : "connection error";
+    return `${target.provider}: could not unload ${target.modelId} (${detail}); it may still be loaded`;
+  }
+
+  async function performUnload(
+    ctx: ExtensionContext,
+    target: LocalUnloadTarget,
+    signal: AbortSignal | undefined,
+  ): Promise<void> {
+    const state = handle?.getState(target.provider);
+    if (!state) {
+      ctx.ui.notify(`${target.provider}: provider is no longer registered; no unload performed`, "warning");
+      return;
+    }
+    const key = `${target.provider}\u0000${target.modelId}`;
+    if (unloadsInFlight.has(key)) {
+      ctx.ui.notify(`${target.provider}: unload of ${target.modelId} is already running`, "info");
+      return;
+    }
+    unloadsInFlight.add(key);
+    ctx.ui.setStatus("local-unload", `Unloading ${target.modelId}`);
+    try {
+      const result = await unloadModel({
+        baseUrl: state.instance.baseUrl,
+        apiKey: state.instance.apiKey,
+        modelId: target.modelId,
+        kind: target.kind,
+        signal,
+        timeoutMs: UNLOAD_TIMEOUT_MS,
+        log: debugLog,
+      });
+      if (result.ok) {
+        ctx.ui.notify(`${target.provider}: ${target.modelId} unload request accepted`, "info");
+      } else {
+        ctx.ui.notify(unloadFailureMessage(target, result), "warning");
+      }
+    } finally {
+      unloadsInFlight.delete(key);
+      ctx.ui.setStatus("local-unload", undefined);
+    }
+  }
+
+  async function confirmAndUnload(
+    ctx: ExtensionContext,
+    target: LocalUnloadTarget,
+    signal: AbortSignal | undefined,
+  ): Promise<void> {
+    if (!ctx.hasUI) {
+      ctx.ui.notify(
+        `${target.provider}: interactive confirmation is unavailable; left ${target.modelId} loaded`,
+        "warning",
+      );
+      return;
+    }
+    let confirmed = false;
+    try {
+      confirmed = await ctx.ui.confirm(
+        `Unload ${target.provider}/${target.modelId}?`,
+        "Unloading frees local GPU/RAM. The next request will load the model again; " +
+          "the unload can take a while. Unload now?",
+        { timeout: DIALOG_TIMEOUT_MS, signal },
+      );
+    } catch {
+      ctx.ui.notify(`${target.provider}: unload prompt failed; left ${target.modelId} loaded`, "warning");
+      return;
+    }
+    if (!confirmed) {
+      ctx.ui.notify(`${target.provider}: left ${target.modelId} loaded`, "info");
+      return;
+    }
+    await performUnload(ctx, target, signal);
+  }
 
   /**
    * Two-step consent flow shared by the session-start prompt and the
@@ -394,7 +545,8 @@ export default async function (pi: ExtensionAPI): Promise<void> {
   }
 
   async function promptNewModels(state: InstanceState, ctx: ExtensionContext): Promise<void> {
-    if (!config.promptLoad || !handle) return;
+    // Radiance never uses llama-swap's load-consent flow.
+    if (state.instance.kind !== "llama-swap" || !config.promptLoad || !handle) return;
     let unprompted = [...state.pendingOfferIds].filter((id) => !state.promptedIds.has(id));
     // Skipped new IDs stay skipped across pi restarts (persisted asked
     // flag); only consulted when the cache is on.
@@ -420,17 +572,20 @@ export default async function (pi: ExtensionAPI): Promise<void> {
    * `loadConfig` picks it up read-only. Skipping is remembered so the
    * popup does not reappear. Saving re-registers from a fresh config.
    */
-  async function runSetup(ctx: ExtensionContext, options: { force?: boolean } = {}): Promise<void> {
-    if (!handle || !ctx.hasUI) return;
+  async function runSetup(
+    ctx: ExtensionContext,
+    options: { force?: boolean; fromWelcome?: boolean } = {},
+  ): Promise<boolean> {
+    if (!handle || !ctx.hasUI) return false;
     if (handle.config.hasInstances) {
       if (options.force) {
         ctx.ui.notify("llama-swap: base URL is set via the instances list in settings.json", "info");
       }
-      return;
+      return false;
     }
     if (!options.force) {
-      if (handle.config.explicitlyConfigured) return;
-      if (loadSetupState(handle.config.stateFile).setupDismissed) return;
+      if (handle.config.explicitlyConfigured) return false;
+      if (loadSetupState(handle.config.stateFile).setupDismissed) return false;
     }
     const current = handle.config.instances[0]?.baseUrl;
     let input: string | undefined;
@@ -444,43 +599,203 @@ export default async function (pi: ExtensionAPI): Promise<void> {
       input = undefined;
     }
     if (input === undefined || input.trim() === "") {
-      markSetupDismissed(handle.config.stateFile);
-      ctx.ui.notify("llama-swap: kept current configuration", "info");
-      return;
+      // A cancelled setup inside the welcome menu returns to the menu; it
+      // does not dismiss the whole welcome flow. The standalone command
+      // retains the old dismiss-and-remember behavior.
+      if (!options.fromWelcome) markSetupDismissed(handle.config.stateFile);
+      ctx.ui.notify(
+        options.fromWelcome
+          ? "llama-swap: setup cancelled — returning to welcome menu"
+          : "llama-swap: kept current configuration",
+        "info",
+      );
+      return false;
     }
     const normalized = normalizeBaseUrl(input);
     if (!normalized) {
       ctx.ui.notify(`llama-swap: invalid base URL "${input}" — kept current configuration`, "warning");
-      return;
+      return false;
     }
     if (normalized === current) {
-      markSetupDismissed(handle.config.stateFile);
+      if (!options.fromWelcome) markSetupDismissed(handle.config.stateFile);
       ctx.ui.notify(`llama-swap: already configured for ${normalized}`, "info");
-      return;
+      if (handle.config.instances[0]?.apiKey === DEFAULT_API_KEY) {
+        const reminder = defaultApiKeyReminder(handle.config.instances[0].provider, "llama-swap");
+        ctx.ui.notify(reminder.message, reminder.type);
+      }
+      // The localhost default is only a fallback, not a completed setup.
+      return handle.config.explicitlyConfigured;
     }
     const result = writeSettingsUrl(dirname(handle.config.stateFile), normalized);
     if (!result.ok) {
       ctx.ui.notify(`llama-swap: setup failed — ${result.error}`, "error");
-      return;
+      return false;
     }
     const previousHandle = handle;
     try {
       const nextConfig = loadConfig({
-        log: (message) => console.error(`[pi-better-llama-swap] ${message}`),
+        log: (message) => console.error(`[pi-local-llm-harbor] ${message}`),
       });
       handle = await registerProviders(pi, nextConfig);
       config = nextConfig;
     } catch {
       handle = previousHandle;
       ctx.ui.notify("llama-swap: setup saved, but re-registration failed", "error");
-      return;
+      return false;
     }
     ctx.ui.notify(`llama-swap: base URL set to ${normalized}`, "info");
     if (handle.config.instances[0]?.apiKey === DEFAULT_API_KEY) {
-      ctx.ui.notify(
-        "llama-swap: no API key configured — run /login llama-swap to set one (local servers ignore it)",
-        "info",
+      const reminder = defaultApiKeyReminder(handle.config.instances[0].provider, "llama-swap");
+      ctx.ui.notify(reminder.message, reminder.type);
+    }
+    return true;
+  }
+
+  /** Radiance setup: prompt for a base URL, probe `GET /v1/models`, and
+   * persist it in the `"radiance"` settings section. No enrichment or
+   * load consent is involved; missing capabilities use fallbacks. */
+  async function runRadianceSetup(
+    ctx: ExtensionContext,
+    options: { force?: boolean } = {},
+  ): Promise<boolean> {
+    if (!handle || !ctx.hasUI) return false;
+    const currentInstance = handle.config.instances.find((instance) => instance.kind === "radiance");
+    const current = currentInstance?.baseUrl;
+    if (!options.force && current) return false;
+    let input: string | undefined;
+    try {
+      input = await ctx.ui.input(
+        "Radiance base URL (e.g. http://localhost:8181)",
+        current ?? "http://localhost:8181",
+        { timeout: DIALOG_TIMEOUT_MS },
       );
+    } catch {
+      return false;
+    }
+    if (input === undefined || input.trim() === "") {
+      ctx.ui.notify("radiance: setup cancelled — returning to welcome menu", "info");
+      return false;
+    }
+    const normalized = normalizeBaseUrl(input);
+    if (!normalized) {
+      ctx.ui.notify(`radiance: invalid base URL "${input}" — kept current configuration`, "warning");
+      return false;
+    }
+    const probe = await discoverRadianceModelsDetailed({
+      baseUrl: normalized,
+      apiKey: currentInstance?.apiKey ?? process.env.RADIANCE_API_KEY,
+      timeoutMs: handle.config.fetchTimeoutMs,
+      log: (message) => console.error(`[pi-local-llm-harbor] ${message}`),
+    });
+    if (probe.error) {
+      ctx.ui.notify(`radiance: probe failed for ${normalized} — ${probe.error}; kept current configuration`, "warning");
+      return false;
+    }
+    if (probe.entries.length === 0) {
+      ctx.ui.notify(`radiance: no models discovered at ${normalized}; kept current configuration`, "warning");
+      return false;
+    }
+    if (normalized === current) {
+      ctx.ui.notify(`radiance: already configured for ${normalized}`, "info");
+      if (currentInstance?.apiKey === DEFAULT_RADIANCE_API_KEY) {
+        const reminder = defaultApiKeyReminder(currentInstance.provider, "radiance");
+        ctx.ui.notify(reminder.message, reminder.type);
+      }
+      return true;
+    }
+    const result = writeSettingsSectionUrl(dirname(handle.config.stateFile), "radiance", normalized);
+    if (!result.ok) {
+      ctx.ui.notify(`radiance: setup failed — ${result.error}`, "error");
+      return false;
+    }
+    const previousHandle = handle;
+    try {
+      const nextConfig = loadConfig({
+        log: (message) => console.error(`[pi-local-llm-harbor] ${message}`),
+      });
+      handle = await registerProviders(pi, nextConfig);
+      config = nextConfig;
+    } catch {
+      handle = previousHandle;
+      ctx.ui.notify("radiance: setup saved, but re-registration failed", "error");
+      return false;
+    }
+    ctx.ui.notify(
+      `radiance: base URL set to ${normalized} (${probe.entries.length} model(s) discovered)`,
+      "info",
+    );
+    const radianceInstance = handle.config.instances.find((instance) => instance.kind === "radiance");
+    if (radianceInstance?.apiKey === DEFAULT_RADIANCE_API_KEY) {
+      const reminder = defaultApiKeyReminder(radianceInstance.provider, "radiance");
+      ctx.ui.notify(reminder.message, reminder.type);
+    }
+    return true;
+  }
+
+  /**
+   * First-start welcome menu. It is shown only when neither provider is
+   * explicitly configured and the user has not dismissed setup. Each
+   * successful setup returns here with a green tick; cancellation or a
+   * failed setup returns here without one. Skip/close persists dismissal.
+   * No model load or unload is part of this menu.
+   */
+  async function runWelcome(ctx: ExtensionContext): Promise<void> {
+    if (!handle || !ctx.hasUI) return;
+    if (handle.config.explicitlyConfigured) return;
+    if (loadSetupState(handle.config.stateFile).setupDismissed) return;
+
+    const done = new Set<WelcomeProvider>();
+    while (true) {
+      if (!handle) {
+        ctx.ui.notify("llama-swap: extension failed to initialize", "error");
+        return;
+      }
+      let choice: string | undefined;
+      try {
+        choice = await ctx.ui.select(WELCOME_TITLE, welcomeMenuOptions(done), {
+          timeout: DIALOG_TIMEOUT_MS,
+        });
+      } catch {
+        choice = undefined;
+      }
+      const selection = parseWelcomeChoice(choice);
+      if (selection.type === "close" || selection.type === "skip") {
+        markSetupDismissed(handle.config.stateFile);
+        ctx.ui.notify("Welcome setup closed — saved configuration is kept", "info");
+        return;
+      }
+      if (selection.type === "coming-soon") {
+        ctx.ui.notify("More providers are coming soon", "info");
+        continue;
+      }
+      if (selection.type === "invalid") {
+        ctx.ui.notify("Welcome: unknown menu choice", "warning");
+        continue;
+      }
+
+      const provider = selection.provider;
+      if (done.has(provider)) {
+        ctx.ui.notify(
+          provider === "llama-swap"
+            ? "llama-swap is already set up — choose another provider or skip"
+            : "Radiance is already set up — choose another provider or skip",
+          "info",
+        );
+        continue;
+      }
+
+      const completed = provider === "llama-swap"
+        ? await runSetup(ctx, { force: true, fromWelcome: true })
+        : await runRadianceSetup(ctx, { force: true });
+      if (completed) {
+        done.add(provider);
+        ctx.ui.notify(
+          provider === "llama-swap" ? "llama-swap setup complete" : "Radiance setup complete",
+          "info",
+        );
+      }
+      // Whether setup succeeded, failed, or was cancelled, return to the
+      // menu. Only Skip/close exits the loop.
     }
   }
 
@@ -532,6 +847,8 @@ export default async function (pi: ExtensionAPI): Promise<void> {
       return;
     }
     for (const state of handle.states.values()) {
+      // Radiance has no bare entries and no load consent; skip it.
+      if (state.instance.kind !== "llama-swap") continue;
       const raw = await discoverModelsDetailed({
         baseUrl: state.instance.baseUrl,
         signal: ctx.signal,
@@ -583,6 +900,29 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     },
   });
 
+  pi.registerCommand("radiance-setup", {
+    description: "Configure the Radiance base URL (probes /v1/models; writes settings.json; api key via /login)",
+    handler: async (_args: string, ctx: ExtensionCommandContext): Promise<void> => {
+      await runRadianceSetup(ctx, { force: true });
+    },
+  });
+
+  pi.registerCommand("llama-swap-unload", {
+    description: "Unload the current llama-swap model, or a specified local model (asks first)",
+    handler: async (args: string, ctx: ExtensionCommandContext): Promise<void> => {
+      const target = unloadTargetFromCommand(ctx, args, "llama-swap");
+      if (target) await confirmAndUnload(ctx, target, ctx.signal);
+    },
+  });
+
+  pi.registerCommand("radiance-unload", {
+    description: "Unload the current Radiance model, or a specified local model (asks first)",
+    handler: async (args: string, ctx: ExtensionCommandContext): Promise<void> => {
+      const target = unloadTargetFromCommand(ctx, args, "radiance");
+      if (target) await confirmAndUnload(ctx, target, ctx.signal);
+    },
+  });
+
   pi.registerCommand("llama-swap-load", {
     description: "Load bare models (no context/efforts yet) to discover their metadata",
     handler: async (_args: string, ctx: ExtensionCommandContext): Promise<void> => {
@@ -609,6 +949,8 @@ export default async function (pi: ExtensionAPI): Promise<void> {
       let state: InstanceState | undefined;
       let sawDiscoveryError = false;
       for (const candidate of handle.states.values()) {
+        // Reprobing is a llama-swap-only load/unload cycle.
+        if (candidate.instance.kind !== "llama-swap") continue;
         const raw = await discoverModelsDetailed({
           baseUrl: candidate.instance.baseUrl,
           signal: ctx.signal,
@@ -702,6 +1044,14 @@ export default async function (pi: ExtensionAPI): Promise<void> {
         return;
       }
       const state = target;
+      if (state.instance.kind === "radiance") {
+        const model = state.models.find((candidate) => candidate.id === modelId);
+        ctx.ui.notify(
+          `radiance ${modelId}: context ${model?.contextWindow ?? config.contextWindowFallback} (already discovered)`,
+          "info",
+        );
+        return;
+      }
       const raw = await discoverModelsDetailed({
         baseUrl: state.instance.baseUrl,
         signal: ctx.signal,
@@ -776,12 +1126,25 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     },
   });
 
+  pi.on("model_select", async (event, ctx: ExtensionContext): Promise<void> => {
+    // Restoring a session is not a user choice to unload. Cloud providers
+    // are not in localProviderModels(), so their model changes are ignored.
+    if (event.source === "restore" || !event.previousModel) return;
+    const previous = event.previousModel;
+    if (event.model.provider === previous.provider && event.model.id === previous.id) return;
+    if (!handle) return;
+    const targets = localUnloadTargets(previous.id, localProviderModels(), previous.provider);
+    const target = targets[0];
+    if (!target) return;
+    await confirmAndUnload(ctx, target, ctx.signal);
+  });
+
   pi.on("session_start", async (_event, ctx: ExtensionContext): Promise<void> => {
     if (!handle) {
       ctx.ui.notify("llama-swap: extension failed to initialize", "error");
       return;
     }
-    await runSetup(ctx);
+    await runWelcome(ctx);
     if (!handle) {
       ctx.ui.notify("llama-swap: extension failed to initialize", "error");
       return;
