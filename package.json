@@ -1,6 +1,6 @@
 {
   "name": "pi-local-llm-harbor",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "Pi extension that discovers LLM providers and registers their models with per-model context and reasoning metadata.",
   "keywords": [
     "pi",
