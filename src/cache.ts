@@ -41,11 +41,13 @@ export interface RadianceCacheSnapshot {
   entries: RadianceModelEntry[];
 }
 
+/** Section name → baseUrl → raw snapshot record. The file format is
+ * `{ version, <section>: { <baseUrl>: snapshot } }`; section names come
+ * from each kind's descriptor `cacheSection`, so a new kind adds a
+ * section without editing this module. */
 interface CacheFileData {
   version: number;
-  providers: Record<string, CacheSnapshot>;
-  /** Radiance snapshots, keyed by baseUrl; absent in pre-Radiance files. */
-  radianceProviders?: Record<string, RadianceCacheSnapshot>;
+  [section: string]: unknown;
 }
 
 function snapshotTimestamp(raw: RawRecord): number | null {
@@ -97,12 +99,12 @@ function readCacheFile(cacheFile: string): CacheFileData | null {
   } catch {
     return null;
   }
-  if (!isRecord(parsed) || parsed.version !== CACHE_VERSION || !isRecord(parsed.providers)) {
-    return null;
+  if (!isRecord(parsed) || parsed.version !== CACHE_VERSION) return null;
+  // Every top-level key other than `version` must be a section map.
+  for (const [key, value] of Object.entries(parsed)) {
+    if (key !== "version" && !isRecord(value)) return null;
   }
-  if (parsed.radianceProviders !== undefined && !isRecord(parsed.radianceProviders)) {
-    return null;
-  }
+  if (!isRecord(parsed.providers)) return null;
   return parsed as unknown as CacheFileData;
 }
 
@@ -153,12 +155,8 @@ function loadSnapshot<S>(
   validate: (raw: unknown) => S | null,
 ): S | null {
   const data = readCacheFile(cacheFile);
-  const map = section === "providers"
-    ? data?.providers
-    : section === "radianceProviders"
-      ? data?.radianceProviders
-      : undefined;
-  if (!map) return null;
+  const map = data?.[section];
+  if (!isRecord(map)) return null;
   const raw = map[baseUrl];
   return raw === undefined ? null : validate(raw);
 }
@@ -171,14 +169,8 @@ function saveSnapshot<S extends CacheSnapshot | RadianceCacheSnapshot>(
 ): boolean {
   try {
     const data: CacheFileData = readCacheFile(cacheFile) ?? { version: CACHE_VERSION, providers: {} };
-    data.version = CACHE_VERSION;
-    if (section === "providers") {
-      data.providers = { ...data.providers, [baseUrl]: snapshot as CacheSnapshot };
-    } else if (section === "radianceProviders") {
-      data.radianceProviders = { ...(data.radianceProviders ?? {}), [baseUrl]: snapshot as RadianceCacheSnapshot };
-    } else {
-      return false;
-    }
+    const existing = data[section];
+    data[section] = { ...(isRecord(existing) ? existing : {}), [baseUrl]: snapshot };
     const dir = dirname(cacheFile);
     if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
     const tmp = `${cacheFile}.tmp-${process.pid}`;

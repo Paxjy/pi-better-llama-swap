@@ -21,10 +21,12 @@ All notable changes to this project are documented in this file.
   section (or `RADIANCE_URL` / `kind: "radiance"` instance entries)
   registers a `radiance` provider from `GET /v1/models`, mapping
   `max_model_len`, `capabilities.reasoning_efforts` (incl. `none` →
-  `off`), and image input. Radiance never uses llama-swap enrichment,
-  load consent, approval hold, or sidecar cache; missing cold
-  capabilities use fallbacks without loading the model. `maxTokens`
-  defaults to 16384. `/radiance-setup` probes and persists a base URL.
+  `off`), and image input. Radiance shares the consent-gated enrichment
+  flow (admin load → refresh → admin unload) and a last-good sidecar
+  cache (`radianceProviders` section), but has its own parser and no
+  approval hold; missing cold capabilities use fallbacks without
+  loading the model. `maxTokens` defaults to 16384. `/radiance-setup`
+  probes and persists a base URL.
 
 - First-start welcome menu: with no provider explicitly configured,
   `session_start` offers llama-swap, Radiance, coming-soon, and
@@ -39,7 +41,7 @@ All notable changes to this project are documented in this file.
   unreachable at startup — the warning names the cache age. The first
   refresh of a new session diffs against the snapshot: changed
   metadata holds the cached values until you approve the switch
-  (or run `/llama-swap-refresh`), a llama-swap restart (all models
+  (or run `/harbor-refresh`), a llama-swap restart (all models
   bare again) gets one notice instead of a load prompt, new bare
   models prompt once ever (skips are remembered), and dropped IDs
   are pruned from the cache.

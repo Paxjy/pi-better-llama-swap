@@ -154,14 +154,30 @@ pi loads package.json
 - [test/models.test.ts](../test/models.test.ts): enriched detection, context
   fallback, modalities, reasoning maps, filtering, sorting, and fixture mapping.
 - [test/register.test.ts](../test/register.test.ts): provider setup, offline
-  catalog retention, new IDs, effort changes, refresh failures, and unknown
-  providers.
+  catalog retention, new IDs, effort changes, refresh failures, unknown
+  providers, Radiance cache fill and load-offer queueing.
+- [test/cache.test.ts](../test/cache.test.ts): sidecar sections, atomic
+  writes, defensive reads, and bare-entry merge policies.
+- [test/http.test.ts](../test/http.test.ts): envelope transport, error
+  classification, timeout/abort distinction, ID segment encoding.
+- [test/notify.test.ts](../test/notify.test.ts): outcome-notice wording and
+  API-key reminders.
+- [test/providers.test.ts](../test/providers.test.ts): descriptor exhaustiveness
+  and network-fact consistency.
+- [test/purity.test.ts](../test/purity.test.ts): only `extensions/index.ts`
+  and `src/register.ts` may import pi packages.
+- [test/radiance.test.ts](../test/radiance.test.ts): Radiance parsing,
+  capability mapping, and bare-entry detection.
+- [test/setup.test.ts](../test/setup.test.ts): setup/asked-ids state and
+  guarded settings writes.
 - [test/welcome.test.ts](../test/welcome.test.ts): welcome menu labels, green
   ticks, and provider/skip/coming-soon/close choice parsing.
 - [test/fixtures/README.md](../test/fixtures/README.md): fixture capture and
   recapture rules; fixtures must not be hand-edited to make tests pass.
 - [test/fixtures/models-live.json](../test/fixtures/models-live.json): recorded
   five-model payload used by discovery, mapping, and registration tests.
+- [test/fixtures/radiance-models.json](../test/fixtures/radiance-models.json):
+  recorded Radiance payload (resident + cold entries).
 
 ### Documentation
 

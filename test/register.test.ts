@@ -1015,6 +1015,27 @@ test("Radiance first refresh seeded from cache queues only newly-seen bare IDs",
   }
 });
 
+test("Radiance second refresh does not re-queue a snapshot-enriched bare ID", async () => {
+  const config = radianceConfigWithCache();
+  saveRadianceCacheSnapshot(
+    config.cacheFile,
+    "http://localhost:8181",
+    [{ id: "Known", max_model_len: 262144, capabilities: { reasoning_efforts: ["low", "high"] } }],
+    Date.now(),
+  );
+  const restore = stubFetch(() => jsonResponse({ data: [{ id: "Known", max_model_len: 262144 }] }));
+  try {
+    const { pi } = fakePi();
+    const handle = await registerProviders(pi, config);
+    // Second refresh in the same process: the known bare ID is served
+    // from the cache fill and must not be re-offered a load prompt.
+    await handle.refreshAll();
+    assert.deepEqual([...(handle.getState("radiance")?.pendingOfferIds ?? [])], []);
+  } finally {
+    restore();
+  }
+});
+
 test("Radiance discovery sends the configured API key", async () => {
   let authorization: string | null = null;
   const restore = stubFetch((_url, init) => {

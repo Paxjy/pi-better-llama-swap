@@ -70,6 +70,7 @@ the installed pi/provider before relying on them.
 │   ├── discover.ts    # llama-swap kind: GET /v1/models parser + pi mapping
 │   ├── efforts.ts     # llama-swap kind: effort extraction + map construction
 │   ├── models.ts      # llama-swap kind: entry → pi-ai Model mapping
+│   ├── finalize.ts    # shared finalize pipeline (exclude, dedup, sort)
 │   ├── thinking.ts    # shared thinkingLevelMap builder (off-disable parameterization)
 │   ├── radiance.ts    # Radiance kind: separate parser + pi mapping; missing
 │   │                  #   capabilities use fallbacks
@@ -139,7 +140,7 @@ and its own `test/` file). When adding one, all of the following apply:
 A new kind is complete only when **all** of these exist:
 
 1. One pi-free parser/mapping module (`src/<kind>.ts`) — never built by extending another
-   kind's parsers; imports only shared `types.ts`, `guards.ts`, `thinking.ts`, and `http.ts`.
+   kind's parsers; imports only shared modules (`types.ts`, `guards.ts`, `thinking.ts`, `http.ts`, `finalize.ts`, `providers.ts`).
 2. One `InstanceKind` value and one `ProviderKindDescriptor` entry in `src/providers.ts`,
    including network facts (discovery auth, load/unload request shapes), config metadata
    (settings section, env prefix, defaults, implicit-default flag), and a **stable**
@@ -308,8 +309,8 @@ dispatch itself.
 ## Packaging & workflow
 
 - `package.json`: name `pi-local-llm-harbor`, `"type": "module"`, `engines.node >= 22.19`,
-  `pi.extensions: ["./extensions/index.ts"]`, `files` limited to `extensions/`, `src/`, `README.md`,
-  `LICENSE`. Semver; keep a `CHANGELOG.md` from the first release.
+  `pi.extensions: ["./extensions/index.ts"]`, `files` limited to `extensions/`, `src/`, `docs/`,
+  `README.md`, `CHANGELOG.md`, `LICENSE`. Semver; keep a `CHANGELOG.md` from the first release.
 - Before editing user config (`~/.pi/agent/settings.json`, `models.json`), back it up with a
   timestamp suffix. `@sidshaytay/pi-llama-swap` has been removed; this extension is the sole
   owner of the `llama-swap` provider ID.
@@ -346,7 +347,7 @@ here and in `docs/` in the same commit.
   empty `/model` (the error is still recorded for the warning). Never call
   `context.publish` (persistence is the sidecar cache, not pi's store).
   `force`/`stored`/`credential` are irrelevant for a live catalog.
-- **Config file schema** (`settings.json`): an optional top-level `instances` list plus
+- **Config file schema** (`settings.json`): an optional `instances` list inside the `"llama-swap"` section plus
   per-kind flat sections (e.g. `"llama-swap"`, `"radiance"`), each with `url`, `provider`,
   `apiKey?`, and kind-specific fallbacks. If `instances` is present it defines the
   structure and env vars do not apply (except `persistCache`, which reads the file only);
@@ -363,7 +364,7 @@ here and in `docs/` in the same commit.
   extension.
 - **`maxTokens` is the fixed fallback** (32768 for llama-swap, 16384 for Radiance); do not
   derive it from context window.
-- **`/harbor-refresh`** (alias `/harbor-refresh`): re-registering does *not* re-run `refreshModels` (refresh is
+- **`/harbor-refresh`:** re-registering does *not* re-run `refreshModels` (refresh is
   driven by `ModelRuntime.refresh()`). So the command runs discovery itself and re-registers
   with a static `models` list (which takes effect immediately); on failure it notifies and
   leaves the previous registration untouched. `refreshModels` records its last outcome in a

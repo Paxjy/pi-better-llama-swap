@@ -292,6 +292,9 @@ export async function registerProviders(
     const snapshotModels = toRadiancePiModelsFor(state, snapshot.entries);
     state.previousIds = new Set(snapshotModels.map((model) => model.id));
     state.previousSignatures = new Map(snapshotModels.map((model) => [model.id, signature(model)]));
+    state.snapshotEnrichedIds = new Set(
+      firstEntriesById(snapshot.entries).filter(isEnrichedRadianceEntry).map((entry) => entry.id),
+    );
     state.previousEnrichedIds = new Set(state.previousIds);
     state.models = snapshotModels;
     state.lastModelCount = snapshotModels.length;
@@ -339,11 +342,7 @@ export async function registerProviders(
         // On a fresh process with no in-memory catalog, fall back to the
         // persisted last-good snapshot (both kinds).
         if (state.models.length === 0) {
-          switch (PROVIDER_KINDS[state.instance.kind].cacheSection) {
-            case "providers": tryRestoreCache(state); break;
-            case "radianceProviders": tryRestoreRadianceCache(state); break;
-            default: break;
-          }
+          REFRESH_ADAPTERS[state.instance.kind].restore(state);
         }
         return state.models;
       }
@@ -517,7 +516,7 @@ export async function registerProviders(
       seedBeforeDiscovery: true,
       signatureBasis: "merged",
       requireEnrichedInBoth: false,
-      bareQueueExcludesSnapshotEnriched: false,
+      bareQueueExcludesSnapshotEnriched: true,
       restartDetection: false,
       pruneAskedIdsOnSuccess: false,
     enrichedIds: (_state: InstanceState, _entries: readonly RadianceModelEntry[], currentIds: Set<string>) => new Set(currentIds),
@@ -631,9 +630,9 @@ export async function registerProviders(
       state.pendingRestartNotice = true;
     }
 
-    // `hadBaseline` is captured before any seeding: Radiance's seed
-    // sets hasBaseline, llama-swap's does not — both mean "this refresh
-    // is the first one with a prior snapshot".
+    // `hadBaseline` is captured before any seeding: neither seed sets
+    // hasBaseline (only finishSuccessfulRefresh does) — seededFromCache
+    // alone means "this refresh is the first one with a prior snapshot".
     const firstWithSnapshot = state.seededFromCache && !hadBaseline;
     // Case 1: metadata mismatch against the persisted snapshot — hold
     // live discovery and keep serving the cached catalog until the
@@ -676,7 +675,7 @@ export async function registerProviders(
     // only new bare IDs queue (only-on-change; enriched→bare is the
     // notify-only restart case, bare-in-both was already offered).
     // Otherwise every bare model queues — promptedIds gates repeats.
-    for (const entry of result.entries as readonly { id: string }[]) {
+    for (const entry of firstEntriesById(result.entries as readonly { id: string }[])) {
       if (!currentIds.has(entry.id) || adapter.isEnriched(entry)) continue;
       if (firstWithSnapshot && !newIds.includes(entry.id)) continue;
       if (adapter.bareQueueExcludesSnapshotEnriched && state.snapshotEnrichedIds.has(entry.id)) continue;

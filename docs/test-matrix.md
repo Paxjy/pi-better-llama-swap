@@ -53,7 +53,7 @@ a row is covered on inference.
 | B3 | Malformed envelope (non-object, missing `data`) | Unit | `error` set, `[]` | ✅ | `test/discover.test.ts` |
 | B4 | Malformed entries mixed in | Unit | Bad entries skipped, valid kept | ✅ | `test/discover.test.ts` |
 | B5 | Caller abort | Unit | `aborted: true`, distinguished from error | ✅ | `test/discover.test.ts` |
-| B6 | Timeout | Unit | `aborted: true`, timeout respected | ✅ | `test/discover.test.ts` |
+| B6 | Timeout | Unit | Timeout distinguished from caller abort (`aborted: false`), timeout respected | ✅ | `test/http.test.ts`, `test/discover.test.ts` |
 | B7 | Invalid timeout values | Unit | Fall back to 10s module default | ✅ | `test/discover.test.ts` |
 | B8 | Only GET issued | Unit | No POST from discovery | ✅ | `test/discover.test.ts` |
 | B9 | Server returns HTTP 500 (live) | Isolated | Provider stays empty, pi starts, warning throttled | ✅ | Verified: `isolated-pi.sh ui` + `POST /__set-mode {"mode":"http500"}` → refresh error, no crash |

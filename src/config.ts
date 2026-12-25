@@ -286,7 +286,6 @@ export function loadConfig(options: LoadConfigOptions = {}): ResolvedConfig {
   const log = options.log ?? (() => {});
   const agentDir = resolveAgentDir(options.agentDir, env);
   const settings = readSection(agentDir, "llama-swap");
-  const radianceSettings = readSection(agentDir, "radiance");
   const hasInstances = Object.prototype.hasOwnProperty.call(settings, "instances");
 
   let instances: InstanceConfig[] = [];
@@ -343,14 +342,17 @@ export function loadConfig(options: LoadConfigOptions = {}): ResolvedConfig {
     // section/env prefix (env > file > auth.json > descriptor default).
     // llama-swap gets the built-in instance when nothing is configured;
     // Radiance is added only when explicitly configured.
-    const llama = flatInstanceForKind(PROVIDER_KINDS["llama-swap"], settings, env, agentDir, log);
-    instances = [llama ?? defaultInstance()];
-    const radiance = flatInstanceForKind(PROVIDER_KINDS.radiance, radianceSettings, env, agentDir, log);
-    if (radiance) {
-      if (instances.some((instance) => instance.provider === radiance.provider)) {
-        log(`Ignoring duplicate provider ID: ${radiance.provider}`);
-      } else {
-        instances.push(radiance);
+    for (const descriptor of Object.values(PROVIDER_KINDS)) {
+      const section = readSection(agentDir, descriptor.settingsSection);
+      const instance = flatInstanceForKind(descriptor, section, env, agentDir, log);
+      if (instance) {
+        if (instances.some((existing) => existing.provider === instance.provider)) {
+          log(`Ignoring duplicate provider ID: ${instance.provider}`);
+        } else {
+          instances.push(instance);
+        }
+      } else if (descriptor.implicitDefault) {
+        instances.push(defaultInstance());
       }
     }
 

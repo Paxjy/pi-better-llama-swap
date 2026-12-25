@@ -130,7 +130,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     if (state.pendingChanges.length === 0) return;
     const changes = state.pendingChanges.splice(0);
     for (const change of changes) {
-      ctx.ui.notify(`llama-swap ${change.id} updated: ${formatChange(change)}`, "info");
+      ctx.ui.notify(`${state.instance.provider} ${change.id} updated: ${formatChange(change)}`, "info");
     }
   }
 
@@ -490,9 +490,11 @@ export default async function (pi: ExtensionAPI): Promise<void> {
         `minutes and pin GPU/RAM; it will be unloaded again afterwards. Load now?`,
       skipNotice: "radiance: left models unloaded; capabilities will be discovered on first use.",
       loadFailureNotice: (modelId, outcome) =>
-        outcome.loadFailure === "timeout"
-          ? `radiance: load of ${modelId} timed out after ${Math.round(config.loadTimeoutMs / 1000)}s — skipped`
-          : `radiance: failed to load ${modelId} (${failureDetail(outcome.loadFailure, outcome.loadStatus)}) — skipped`,
+        outcome.loadFailure === undefined
+          ? null
+          : outcome.loadFailure === "timeout"
+            ? `radiance: load of ${modelId} timed out after ${Math.round(config.loadTimeoutMs / 1000)}s — skipped`
+            : `radiance: failed to load ${modelId} (${failureDetail(outcome.loadFailure, outcome.loadStatus)}) — skipped`,
       unloadFailedNotice: (modelId) => `radiance: ${modelId} may still be loaded — unload failed`,
       notifyStillBare: (ctx, state, id, signal) =>
         notifyIfStillBare(ctx, state, id, signal, discoverRadianceModelsDetailed, isEnrichedRadianceEntry, radianceStillBareMessage),
@@ -819,7 +821,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
       // auth.json), so `/login <kind>` keys are honored at setup time.
       const probe = await discoverRadianceModelsDetailed({
         baseUrl: normalized,
-        apiKey: currentInstance?.apiKey ?? profile.probeApiKey?.(agentDir),
+        apiKey: profile.probeApiKey?.(agentDir) ?? currentInstance?.apiKey,
         timeoutMs: handle.config.fetchTimeoutMs,
         log: (message) => console.error(`[pi-local-llm-harbor] ${message}`),
       });
@@ -998,7 +1000,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
           ctx.ui.notify(`${state.instance.provider}: ${raw.error}`, "error");
           continue;
         }
-        bare = raw.entries.filter((entry) => !isEnrichedRadianceEntry(entry)).map((entry) => entry.id);
+        bare = [...new Set(raw.entries.filter((entry) => !isEnrichedRadianceEntry(entry)).map((entry) => entry.id))];
       } else {
         const raw = await discoverModelsDetailed({
           baseUrl: state.instance.baseUrl,
@@ -1010,7 +1012,11 @@ export default async function (pi: ExtensionAPI): Promise<void> {
           ctx.ui.notify(`${state.instance.provider}: ${raw.error}`, "error");
           continue;
         }
-        bare = raw.entries.filter((entry) => !isEnrichedEntry(entry)).map((entry) => entry.id);
+        bare = [...new Set(raw.entries.filter((entry) => !isEnrichedEntry(entry)).map((entry) => entry.id))];
+        if (config.excludePattern) {
+          const exclude = new RegExp(config.excludePattern);
+          bare = bare.filter((id) => !exclude.test(id));
+        }
       }
       if (bare.length === 0) {
         ctx.ui.notify(`${state.instance.provider}: all models already discovered`, "info");
@@ -1064,6 +1070,9 @@ export default async function (pi: ExtensionAPI): Promise<void> {
           `${outcome.instance.provider}: ${outcome.models.length} model(s) discovered`,
           "info",
         );
+        for (const change of outcome.changes) {
+          ctx.ui.notify(`${outcome.instance.provider} ${change.id} updated: ${formatChange(change)}`, "info");
+        }
         drainChanges(ctx, state);
       }
     }
@@ -1181,6 +1190,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
       await handle.refreshAll(ctx.signal);
       let target: InstanceState | undefined;
       for (const state of handle.states.values()) {
+        if (state.instance.kind !== "llama-swap") continue;
         if (state.models.some((model) => model.id === modelId)) {
           target = state;
           break;

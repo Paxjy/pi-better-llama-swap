@@ -262,6 +262,8 @@ The extension registers nine commands:
 - **`/radiance-setup`** — Probe a Radiance base URL with `GET /v1/models`
   and write it into the `"radiance"` settings section. The fresh-install
   welcome menu also offers this setup; it never loads a model.
+  - **`/radiance-load`** — Offers to load bare Radiance models (no
+  capabilities reported) via the admin load endpoint, then unloads them.
 - **`/llama-swap-unload [modelId]`** and **`/radiance-unload [modelId]`** —
   Ask before unloading the current selected model (when no ID is supplied),
   or a named model from the corresponding local provider. The command never
